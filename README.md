@@ -6,42 +6,52 @@
 
 > 本项目与 EA、Westwood 无关，未获其认可。仓库里没有原版游戏文件。请勿用于商业用途。
 
-## 和 VERA20K 的关系
+## 下载资源包
 
-引擎来自 [VERA20K](https://github.com/YuriPlanet/vera20k)，作者是 Halvor Nikolai Rusten 和社区贡献者。**本仓库是改动过的版本，不是 VERA20K，也不是它的官方构建**，出了问题请别去找他们。
+仓库里只有代码。要玩起来，还需要两个资源包，**两个都要**：
 
-- 第一个提交是上游 v0.5.4 的源码，去掉了上游专属的标识、启动器、网站和发布流程。
-- 第二个提交是我们的全部改动，用 `git show` 就能看到改了什么。
+<!-- 网盘地址：把下面表格里的「待填」换成 [下载](链接) 提取码 xxxx -->
+| 文件 | 大小 | 百度网盘 | 夸克网盘 |
+|---|---|---|---|
+| `红警2-美术资源包.zip` | 2.73 GB | 待填 | 待填 |
+| `红警2-游戏资源包.zip` | 655 MB | 待填 | 待填 |
 
-想把自己的改动合回上游，请直接去上游仓库提交。
+- **美术资源包**：我们重画的全部高清画面。
+- **游戏资源包**：原版《尤里的复仇》的游戏文件，版权归 EA。自己有正版的，不用下这个包，见下面第 2 步的另一种做法。
 
-## 主要改动
+## 怎么用
 
-| 内容 | 在哪 |
-|---|---|
-| 读取和绘制高清素材 | `src/render`、`docs/en/hd-art.md` |
-| 素材包打包、压缩 | `tools/hd_pack` |
-| iPhone、iPad 版和触控界面 | `ios`、`src/ios.rs`、`tools/ios_app.py` |
-| 安卓版 | `android` |
-| 鸿蒙版 | `ohos` |
-| Mac 版打包 | `tools/mac_app.py` |
-| 游戏内导入资源包 | `src/util/resource_pack.rs` |
-| 简体中文 | `src/i18n` |
+**1. 装好游戏。** 以前装过 App 的直接用；没装过的，按下面「编译」自己编一个。
 
-## 要准备的文件
+**2. 在电脑上把两个包合成一个 `RA2-HD.zip`**（需要 Python 3，不用装别的）。下载[合并脚本](tools/hd_pack/merge_packs.py)，和两个包放在同一个文件夹，运行：
 
-代码之外还要两样东西：
+```bash
+python3 merge_packs.py 红警2-美术资源包.zip 红警2-游戏资源包.zip RA2-HD.zip
+```
 
-1. **美术资源包**：我们重画的高清素材。下载地址：待补。
-2. **原版游戏文件**：《尤里的复仇》完整的游戏文件夹，里面有 `ra2.mix` 和 `ra2md.mix`。请用自己买的正版（Steam、EA App 都有）。
-
-用下面的命令合成一个 `RA2-HD.zip`，游戏第一次打开时导入它：
+自己有正版的，下载整个仓库，在仓库目录里运行下面这句，最后得到的文件一样能用：
 
 ```bash
 python3 -m tools.hd_pack.make_import_zip 红警2-美术资源包.zip "<尤里的复仇文件夹>" RA2-HD.zip
 ```
 
-脚本会从你自己的游戏里取出调色板和 `artmd.ini`，加上本项目的图片设置，再和美术包、游戏文件一起打包。
+**3. 导入。** 把 `RA2-HD.zip` 传到手机或平板上，打开游戏，点「导入游戏文件」，选中它。等进度走完，游戏会自己进主菜单。Mac 上步骤一样。
+
+Windows 版还没做导入界面，先手动摆：把 `RA2-HD.zip` 解开，和程序放成下面这样，再新建一个 `VERA.INI`，写上游戏文件夹的位置。
+
+```
+Red Alert 2.exe
+VERA.INI
+Yuri's Revenge\
+Mods\VERA HD\
+```
+
+```ini
+[Paths]
+GameDir=D:/你的文件夹/Yuri's Revenge
+```
+
+手机上需要留出大约 8 GB 空间；导入成功后，`RA2-HD.zip` 可以删掉，装好后约占 4 GB。
 
 ## 编译
 
@@ -64,6 +74,28 @@ Mac 正式包用 `python3 -m tools.mac_app`，要有自己的 Developer ID 证�
 **联机**：两台设备要用同一份源码、同样的功能开关编译，否则进不了同一个房间。所以各平台都带 `--no-default-features`。
 
 `tools/` 里和上游发布、桌面启动器有关的脚本依赖已去掉的部分，在这里不能用。
+
+## 和 VERA20K 的关系
+
+引擎来自 [VERA20K](https://github.com/YuriPlanet/vera20k)，作者是 Halvor Nikolai Rusten 和社区贡献者。**本仓库是改动过的版本，不是 VERA20K，也不是它的官方构建**，出了问题请别去找他们。
+
+- 第一个提交是上游 v0.5.4 的源码，去掉了上游专属的标识、启动器、网站和发布流程。
+- 第二个提交是我们的全部改动，用 `git show` 就能看到改了什么。
+
+想把自己的改动合回上游，请直接去上游仓库提交。
+
+## 主要改动
+
+| 内容 | 在哪 |
+|---|---|
+| 读取和绘制高清素材 | `src/render`、`docs/en/hd-art.md` |
+| 素材包打包、压缩 | `tools/hd_pack` |
+| iPhone、iPad 版和触控界面 | `ios`、`src/ios.rs`、`tools/ios_app.py` |
+| 安卓版 | `android` |
+| 鸿蒙版 | `ohos` |
+| Mac 版打包 | `tools/mac_app.py` |
+| 游戏内导入资源包 | `src/util/resource_pack.rs` |
+| 简体中文 | `src/i18n` |
 
 ## 许可
 
