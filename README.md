@@ -13,8 +13,8 @@
 <!-- 网盘地址：把下面表格里的「待填」换成 [下载](链接) 提取码 xxxx -->
 | 文件 | 大小 | 百度网盘 | 夸克网盘 |
 |---|---|---|---|
-| `红警2-美术资源包.zip` | 2.73 GB | 待填 | 待填 |
-| `红警2-游戏资源包.zip` | 655 MB | 待填 | 待填 |
+| `红警2-美术资源包.zip` | 2.73 GB | https://pan.baidu.com/s/14ZZUuK2cAg8wcDeZngoMlg?pwd=g9xi | https://pan.quark.cn/s/ef05c9e58c53 |
+| `红警2-游戏资源包.zip` | 655 MB | https://pan.baidu.com/s/14ZZUuK2cAg8wcDeZngoMlg?pwd=g9xi | https://pan.quark.cn/s/ef05c9e58c53 |
 
 - **美术资源包**：我们重画的全部高清画面。
 - **游戏资源包**：原版《尤里的复仇》的游戏文件，版权归 EA。自己有正版的，不用下这个包，见下面第 2 步的另一种做法。
