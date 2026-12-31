@@ -306,7 +306,7 @@ pub(super) fn controls(
                 Check::SmoothOnlineMenus,
                 Check::ShowStringKeys,
                 Check::PerformanceStats,
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_env = "ohos"))]
                 Check::Ra2Mode,
                 Check::WideMainMenu,
             ]
@@ -317,7 +317,6 @@ pub(super) fn controls(
                 check(&mut row, id, x, top + i as i32 * 24);
             }
             check(&mut row, Check::SkipIntro, right, top);
-            check(&mut row, Check::VeraIcon, right, top + 24);
             if HAS_HD_MAP_PREVIEWS {
                 check(&mut row, Check::HdMapPreviews, right, top + 48);
             }
@@ -390,7 +389,7 @@ pub(super) fn controls(
                 RectPx::new(right, lower, OPTIONS_COMBO_W, 17),
             );
             let touch_checks: &[Check] = &[
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_env = "ohos"))]
                 Check::TouchControls,
                 #[cfg(target_os = "android")]
                 Check::TouchCameraStick,

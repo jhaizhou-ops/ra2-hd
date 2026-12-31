@@ -203,11 +203,13 @@ mod native {
     use zip::unstable::read::ZipIterable;
 
     // Bound even overwritten files and empty directories. Loose folders keep
-    // their existing limits in the consumers that read them.
+    // their existing limits in the consumers that read them. The bytes bound
+    // stops a runaway archive, not a real mod: the HD art pack alone unpacks
+    // to about 9 GiB.
     const MAX_PARTS: usize = 32;
     const MAX_ENTRIES: usize = 50_000;
     const MAX_DEPTH: usize = 16;
-    const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    const MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
     #[derive(Debug)]
     enum Kind {

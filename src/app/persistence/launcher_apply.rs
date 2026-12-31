@@ -15,7 +15,7 @@ use crate::app::match_runtime::state::MatchState;
 use crate::app::persistence::PersistenceState;
 use crate::app::persistence::options::audio::{AudioVolume, apply_volume, set_volume};
 use crate::app::persistence::options::launcher::moved;
-#[cfg(target_os = "android")]
+#[cfg(native_hud)]
 use crate::app::persistence::options::persist_options_profile;
 use crate::app::persistence::options::persist_options_profile_mut;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
@@ -110,11 +110,11 @@ pub(crate) fn dispatch_launcher_preview_event(
                 &tag,
             ) {
                 settings.choose_language(tag);
-                // Android can kill a backgrounded app without delivering a
-                // window close event, so keep the chosen language on disk at
-                // once instead of waiting for Options to close back to the
-                // main menu.
-                #[cfg(target_os = "android")]
+                // A phone's system can kill a backgrounded app without
+                // delivering a window close event, so keep the chosen language
+                // on disk at once instead of waiting for Options to close back
+                // to the main menu.
+                #[cfg(native_hud)]
                 persist_options_profile(config, settings);
             }
         }
@@ -286,14 +286,11 @@ fn show_vera_icon(
         crate::util::app_icon::apply(vera_icon);
     }
     #[cfg(not(target_os = "android"))]
-    let _ = profile;
+    let _ = (config, profile, vera_icon);
     if platform.window.is_visible() == Some(false) {
         return;
     }
-    let ra2_dir = config
-        .game_config()
-        .map(|config| config.paths.ra2_dir.as_path());
-    if let Some(icon) = crate::app::window_icon::WindowIcon::chosen(vera_icon, ra2_dir) {
+    if let Some(icon) = crate::app::window_icon::WindowIcon::ours() {
         icon.show_on(&platform.window);
     }
 }

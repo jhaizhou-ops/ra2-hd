@@ -175,6 +175,10 @@ pub struct PathsConfig {
     migration: Option<legacy::Migration>,
 }
 
+/// The HD build's art mod, the folder [`PathsConfig::mod_name`] plays when
+/// VERA.INI names none.
+pub const HD_MOD: &str = "VERA HD";
+
 impl PathsConfig {
     /// An options-only profile has no game selection to preserve.
     pub fn has_saved_game_dir(&self) -> bool {
@@ -219,8 +223,14 @@ impl PathsConfig {
     }
 
     /// The mod folder's name this launch asks for; `None` is the original game.
+    /// Without a `[Paths] Mod` line the HD build plays its own art,
+    /// [`HD_MOD`], once that folder is in the mods folder: a player who
+    /// copies it in needs no Mods page. A blank line is still no mod.
     pub fn mod_name(&self) -> Option<&str> {
-        self.mod_name.as_deref().filter(|name| !name.is_empty())
+        match self.mod_name.as_deref() {
+            Some(name) => Some(name).filter(|name| !name.is_empty()),
+            None => self.mods_dir().join(HD_MOD).is_dir().then_some(HD_MOD),
+        }
     }
 
     /// Whether experimental Multi-Mod Mode is active (`ExperimentalMaster` && `MultiModMode`).
@@ -338,7 +348,7 @@ pub fn default_settings_dir() -> Result<PathBuf> {
     Ok(PathBuf::from("/saves/profile"))
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub fn default_settings_dir() -> Result<PathBuf> {
     // Android has neither HOME nor a writable working directory at start-up;
     // the cdylib hands its `internal_data_path` over before anything reads a
@@ -361,7 +371,8 @@ pub fn default_settings_dir() -> Result<PathBuf> {
 #[cfg(not(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
     target_os = "android",
-    target_os = "horizon"
+    target_os = "horizon",
+    target_env = "ohos"
 )))]
 pub fn default_settings_dir() -> Result<PathBuf> {
     if cfg!(target_os = "windows") {
@@ -380,6 +391,11 @@ pub fn default_settings_dir() -> Result<PathBuf> {
     );
     if cfg!(target_os = "macos") {
         Ok(home.join("Library/Application Support/VERA20k"))
+    } else if cfg!(target_os = "ios") {
+        // HOME is the app's sandbox container. Its Documents folder is the one
+        // the Files app and Finder's file sharing show (UIFileSharingEnabled in
+        // ios/Info.plist), so the player copies the game in beside VERA.INI.
+        Ok(home.join("Documents"))
     } else {
         Ok(linux_data_home(std::env::var_os("XDG_DATA_HOME"), &home).join("VERA20k"))
     }
@@ -630,11 +646,18 @@ impl GameConfig {
         game: Option<PathBuf>,
     ) -> Result<Self> {
         let source = ProfileSource::locate(working, executable)?;
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         let fallback = android_unconfigured_asset_root()?;
+        #[cfg(target_os = "ios")]
+        let fallback = ios_game_folder(&default_settings_dir()?);
         #[cfg(target_os = "horizon")]
         let fallback = PathBuf::from("sdmc:/game");
-        #[cfg(not(any(target_os = "android", target_os = "horizon")))]
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "horizon",
+            target_env = "ohos"
+        )))]
         let fallback = retail_asset_root_from_executable(executable)?;
         let mut config = Self::read_profile(
             &source.directory,
@@ -871,12 +894,16 @@ impl ProfileSource {
         if let Some(dir) = std::env::var_os("VERA20K_SETTINGS_DIR").filter(|p| !p.is_empty()) {
             return Self::discover(vec![working.join(dir)], default_settings_dir());
         }
-        #[cfg(any(target_os = "android", target_os = "horizon"))]
+        #[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
         let beside = {
             let _ = executable;
             default_settings_dir()?
         };
-        #[cfg(not(any(target_os = "android", target_os = "horizon")))]
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "horizon",
+            target_env = "ohos"
+        )))]
         let beside = retail_asset_root_from_executable(executable)?;
         let mut folders = vec![working.to_owned(), beside];
         folders.dedup();
@@ -899,7 +926,11 @@ impl ProfileSource {
             // an installation without an available platform data directory.
             if (directory.join("Cargo.toml").is_file()
                 || default.is_err()
-                || cfg!(any(target_os = "android", target_os = "horizon")))
+                || cfg!(any(
+                    target_os = "android",
+                    target_os = "horizon",
+                    target_env = "ohos"
+                )))
                 && (fs::exists(directory.join(legacy::ORIGINAL))
                     || fs::exists(directory.join(legacy::OLD_FILE)))
             {
@@ -915,6 +946,29 @@ impl ProfileSource {
     }
 }
 
+/// iOS: the app bundle is read-only and never holds the game, so a launch
+/// without a saved game folder plays the first folder in Documents (sorted by name)
+/// whose top holds both master archives (`holds_master_archives`), the folder
+/// the player copied in through Finder or the Files app. Without one it names
+/// `Documents/ra2`, which the missing installation card then shows as the
+/// place to copy the game to. The game must sit in a subfolder: Documents
+/// itself is the settings folder.
+#[cfg(target_os = "ios")]
+fn ios_game_folder(documents: &Path) -> PathBuf {
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(documents)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    folders.sort();
+    folders
+        .into_iter()
+        .find(|folder| crate::util::case_insensitive_path::holds_master_archives(folder))
+        .unwrap_or_else(|| documents.join("ra2"))
+}
+
 /// Fallback game folder Android names when no `VERA.INI` has been written
 /// yet (`<data_dir>/ra2`, outside the settings files). Shared with the startup
 /// card and import dialog so an unconfigured install still displays
@@ -924,7 +978,14 @@ pub fn android_unconfigured_asset_root() -> Result<PathBuf> {
 }
 
 /// Return the directory that retail `WinMain` makes its file-search root.
-#[cfg(any(not(any(target_os = "android", target_os = "horizon")), test))]
+#[cfg(any(
+    not(any(
+        target_os = "android",
+        target_os = "horizon",
+        target_env = "ohos"
+    )),
+    test
+))]
 fn retail_asset_root_from_executable(executable: &Path) -> Result<PathBuf> {
     executable
         .parent()
@@ -1803,6 +1864,21 @@ mod tests {
                 Path::new("/home/<you>/.local/share")
             );
         }
+    }
+
+    #[test]
+    fn without_a_mod_line_the_hd_mod_plays_once_it_is_in_the_mods_folder() {
+        let fixture = ConfigFixture::new();
+        let launch = fixture.0.join("launch");
+        let config = |line: &str| {
+            std::fs::write(launch.join(FILENAME), format!("[Paths]\n{line}")).unwrap();
+            GameConfig::load_in(&launch, &fixture.0.join("app")).unwrap()
+        };
+        assert_eq!(config("").paths.mod_name(), None);
+        std::fs::create_dir_all(launch.join("Mods").join(HD_MOD)).unwrap();
+        assert_eq!(config("").paths.mod_name(), Some(HD_MOD));
+        assert_eq!(config("Mod=\n").paths.mod_name(), None);
+        assert_eq!(config("Mod=Other\n").paths.mod_name(), Some("Other"));
     }
 
     /// Host-native paths: `Path` only splits on the host's separators, so a

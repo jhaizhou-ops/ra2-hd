@@ -621,7 +621,7 @@ impl LauncherOptionsLayout {
     ) -> Option<Self> {
         launcher_slide_column_for(category, plan, has_mods)?;
         let scale = crate::ui::shell::geom::shell_scale(width, height).anchored_right();
-        let docked = scale.dialog_rect().x;
+        let docked = scale.spare_left();
         let spare = (docked as f32 / scale.factor()).floor() as i32;
         let columns = launcher_pages::WideColumns::new(spare)?;
         // Whole authored pixels, so every control keeps its authored size.

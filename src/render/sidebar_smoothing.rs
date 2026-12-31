@@ -304,7 +304,7 @@ fn hd_picture(pixels: &[u8], width: usize, height: usize, factor: usize) -> Opti
     let picture = image::RgbaImage::from_raw(
         size[0],
         size[1],
-        crate::render::hd_loader::read_picture(&path, size)?,
+        crate::render::hd_loader::read_picture(&path, &[size])?,
     )?;
     let picture = if factor == 4 {
         picture

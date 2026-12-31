@@ -458,6 +458,7 @@ fn build_native_loading_instances(
             &mut instances,
             &campaign.layout,
             atlas.background,
+            pictured,
             atlas.title_bar,
             atlas.progress_background,
             atlas.solid_texel,
@@ -564,16 +565,21 @@ fn push_campaign_loading_chrome(
     out: &mut Vec<SpriteInstance>,
     layout: &CampaignLoadingLayout,
     background: Option<LoadingScreenEntry>,
+    pictured: bool,
     title_bar: Option<LoadingScreenEntry>,
     progress_background: Option<LoadingScreenEntry>,
     solid_texel: LoadingScreenEntry,
     scale: ShellScale,
 ) {
     for (entry, rect) in [
-        (title_bar, layout.title),
-        (background, layout.body),
-        (progress_background, layout.bar),
+        (Some(title_bar), layout.title),
+        // The wide picture under the screen holds the mission's background.
+        ((!pictured).then_some(background), layout.body),
+        (Some(progress_background), layout.bar),
     ] {
+        let Some(entry) = entry else {
+            continue;
+        };
         if let Some(entry) = entry {
             push_entry_scaled(
                 out,
@@ -1191,6 +1197,7 @@ mod tests {
                     &mut instances,
                     &CampaignLoadingLayout::for_authored_size(size),
                     Some(background),
+                    false,
                     Some(title),
                     Some(bar),
                     solid,

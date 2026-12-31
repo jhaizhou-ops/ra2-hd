@@ -257,6 +257,17 @@ pub struct OwnerVisibility {
     /// saved or hashed.
     #[serde(skip)]
     stale_frames: StaleFrames,
+    /// Monotonic revision set on presentation copies whenever any visibility
+    /// plane data actually changed during [`Self::sync_presentation_into`].
+    /// Remains `0` on unsynced/live planes; never saved or hashed.
+    #[serde(skip)]
+    content_revision: u64,
+}
+
+fn next_fog_content_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 // `clone_from` keeps the target's arrays: the presentation copy of the world
@@ -281,6 +292,7 @@ impl Clone for OwnerVisibility {
             tracked,
             edge_cells,
             stale_frames,
+            content_revision: _,
         } = source;
         self.cells.clone_from(cells);
         self.width = *width;
@@ -293,13 +305,15 @@ impl Clone for OwnerVisibility {
         self.tracked.clone_from(tracked);
         self.edge_cells.clone_from(edge_cells);
         self.stale_frames.clone_from(stale_frames);
+        self.content_revision = 0;
     }
 }
 
 impl OwnerVisibility {
-    /// Bring `mirror`, this plane's presentation copy, up to this plane: as
-    /// `mirror.clone_from(self)`, but the shroud knowledge copies only the
-    /// chunks written since this plane last synced into `mirror`.
+    /// Bring `mirror`, this plane's presentation copy, up to this plane: skips
+    /// redundant array copies when a viewer's visibility plane did not change
+    /// since the last sync, and bumps `mirror.content_revision` only on actual
+    /// visibility changes so shroud/minimap caches dirty-gate losslessly.
     pub fn sync_presentation_into(&mut self, mirror: &mut Self) {
         let Self {
             cells,
@@ -313,18 +327,40 @@ impl OwnerVisibility {
             tracked,
             edge_cells,
             stale_frames,
+            content_revision: _,
         } = self;
-        mirror.cells.clone_from(cells);
-        mirror.width = *width;
-        mirror.height = *height;
-        mirror.ground_flags.clone_from(ground_flags);
-        shroud_knowledge.sync_into(&mut mirror.shroud_knowledge);
-        mirror.map_cell_edge_cache.clone_from(map_cell_edge_cache);
-        mirror.edge_inputs_cache.clone_from(edge_inputs_cache);
-        mirror.dummy_visibility.clone_from(dummy_visibility);
-        mirror.tracked.clone_from(tracked);
-        mirror.edge_cells.clone_from(edge_cells);
-        mirror.stale_frames.clone_from(stale_frames);
+        let mut changed = mirror.content_revision == 0;
+        if mirror.width != *width || mirror.height != *height {
+            mirror.width = *width;
+            mirror.height = *height;
+            changed = true;
+        }
+        if mirror.cells != *cells {
+            mirror.cells.clone_from(cells);
+            changed = true;
+        }
+        if mirror.ground_flags != *ground_flags {
+            mirror.ground_flags.clone_from(ground_flags);
+            changed = true;
+        }
+        if shroud_knowledge.sync_into_changed_eq(&mut mirror.shroud_knowledge) {
+            changed = true;
+        }
+        if mirror.map_cell_edge_cache != *map_cell_edge_cache {
+            mirror.map_cell_edge_cache.clone_from(map_cell_edge_cache);
+            changed = true;
+        }
+        if mirror.dummy_visibility != *dummy_visibility {
+            mirror.dummy_visibility.clone_from(dummy_visibility);
+            changed = true;
+        }
+        if changed {
+            mirror.edge_inputs_cache.clone_from(edge_inputs_cache);
+            mirror.tracked.clone_from(tracked);
+            mirror.edge_cells.clone_from(edge_cells);
+            mirror.stale_frames.clone_from(stale_frames);
+            mirror.content_revision = next_fog_content_revision();
+        }
     }
 }
 
@@ -390,6 +426,7 @@ impl OwnerVisibility {
             },
             edge_cells: EdgeCells::complete(),
             stale_frames: StaleFrames::current(len),
+            content_revision: 0,
         }
     }
 
@@ -2123,6 +2160,27 @@ impl FogState {
     /// on every load.
     pub fn view_generation(&self) -> u64 {
         self.view_generation
+    }
+
+    /// Lossless per-owner fog revision for presentation caches (shroud ABuffer,
+    /// minimap, static ground). On presentation-synced copies where
+    /// [`OwnerVisibility::sync_presentation_into`] ran, this stays constant
+    /// whenever `owner`'s visibility plane did not change (even if other houses
+    /// moved or `prepare_fog_view_for` bumped the global counter). On unsynced
+    /// live `FogState` instances (e.g. unit tests), falls back to
+    /// [`Self::view_generation`], as while units light the match's fog: their
+    /// light moves with them and is in no visibility plane.
+    pub fn effective_view_generation(&self, owner: Option<InternedId>) -> u64 {
+        if self.unit_fog.viewer.is_none()
+            && let Some(rev) = owner
+                .and_then(|id| self.by_owner.get(&id))
+                .map(|vis| vis.content_revision)
+                .filter(|&rev| rev != 0)
+        {
+            rev ^ (u64::from(self.radar_regrowth) << 63)
+        } else {
+            self.view_generation
+        }
     }
 
     pub fn radar_regrowth(&self) -> bool {

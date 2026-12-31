@@ -55,7 +55,8 @@ pub mod app {
     };
     #[cfg(any(
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-        target_os = "android"
+        target_os = "android",
+        target_os = "ios"
     ))]
     pub use vera20k_app_leaf::app::keyboard_shim;
 

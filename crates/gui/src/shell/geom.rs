@@ -81,6 +81,22 @@ impl RectPx {
     }
 }
 
+/// The share of a window's width at its left and right that the screen's
+/// cutout and rounded corners hide, as `f32` bits: zero but on a host that
+/// reports them ([`set_safe_sides`]).
+static SAFE_SIDES: [std::sync::atomic::AtomicU32; 2] =
+    [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+
+/// The host's screen hides `left` and `right` of a window's width (shares,
+/// 0 to 0.5): every scaled layout keeps clear of them, its window still
+/// reaching the edges for the backdrop behind it. A share, not pixels, so a
+/// layout on a render frame of another size keeps the same clearance.
+pub fn set_safe_sides(left: f32, right: f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SAFE_SIDES[0].store(left.clamp(0.0, 0.5).to_bits(), Relaxed);
+    SAFE_SIDES[1].store(right.clamp(0.0, 0.5).to_bits(), Relaxed);
+}
+
 /// Corner-rounded uniform mapping from a layout authored at a base size
 /// (`base_w`x`base_h`) into a live window: one factor on both axes, the
 /// largest that fits the window, with the scaled layout centred and the spare
@@ -162,7 +178,8 @@ impl ShellScale {
     /// layout still fits the window. Glyphs, the software cursor and every
     /// rect use it, so the layout keeps its authored proportions.
     pub fn factor(self) -> f32 {
-        let fit_w = self.screen_w as f32 / self.base_w as f32;
+        let (left, right) = self.safe_sides();
+        let fit_w = (self.screen_w - left - right) as f32 / self.base_w as f32;
         let fit_h = self.screen_h as f32 / self.base_h as f32;
         fit_w.min(fit_h)
     }
@@ -173,9 +190,37 @@ impl ShellScale {
         let factor = self.factor();
         let w = (self.base_w as f32 * factor).round() as i32;
         let h = (self.base_h as f32 * factor).round() as i32;
-        let spare = self.screen_w - w;
-        let x = if self.right { spare } else { spare / 2 };
+        let (left, right) = self.safe_sides();
+        let spare = self.screen_w - left - right - w;
+        let x = left + if self.right { spare } else { spare / 2 };
         RectPx::new(x, (self.screen_h - h) / 2, w, h)
+    }
+
+    /// The window's width the screen hides at its left and right
+    /// ([`set_safe_sides`]), in this window's pixels. None on the unscaled
+    /// mapping, which the host places itself.
+    pub fn safe_sides(self) -> (i32, i32) {
+        if self.is_unscaled() {
+            return (0, 0);
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let side = |share: &std::sync::atomic::AtomicU32| {
+            (f32::from_bits(share.load(Relaxed)) * self.screen_w as f32).round() as i32
+        };
+        (side(&SAFE_SIDES[0]), side(&SAFE_SIDES[1]))
+    }
+
+    /// The part of [`Self::window`] the screen shows ([`Self::safe_sides`]),
+    /// for content laid out from the window's edges.
+    pub fn safe_window(self) -> RectPx {
+        let (left, right) = self.safe_sides();
+        RectPx::new(left, 0, self.screen_w - left - right, self.screen_h)
+    }
+
+    /// The room left of the scaled layout that the screen shows: the
+    /// width a wide page spreads into, from the safe area's left edge.
+    pub fn spare_left(self) -> i32 {
+        self.dialog_rect().x - self.safe_sides().0
     }
 
     /// The whole window this scale maps into. A layout's `screen` is this on

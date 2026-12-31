@@ -2489,10 +2489,10 @@ pub fn current_sidebar_view_hit(
     // radar aperture (`column_copy_area`); the rest of the column is live
     // battlefield and must not swallow tactical cursors or superweapon fires.
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
-    if crate::touch_hud::active() {
+    if crate::touch_hud::active() && !crate::touch_hud::classic_sidebar() {
         return touch_hud_sidebar_view_hit(radar_aperture(frame), cursor_x, cursor_y);
     }
     let _ = radar_aperture;
@@ -2501,7 +2501,7 @@ pub fn current_sidebar_view_hit(
 
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 fn touch_hud_sidebar_view_hit(

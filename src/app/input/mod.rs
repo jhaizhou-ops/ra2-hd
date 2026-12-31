@@ -6,10 +6,12 @@
 //! and are re-exported here; `Presentation`, `Menus`, `Pages` and `Entry`
 //! input modules stay in the root crate until their layers extract.
 
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub use vera20k_app_input::app::input::android_back;
 #[cfg(target_os = "android")]
-pub use vera20k_app_input::app::input::{android_back, android_mouse, android_stylus};
+pub use vera20k_app_input::app::input::{android_mouse, android_stylus};
 #[cfg(any(
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub(crate) use vera20k_app_input::app::input::touch;

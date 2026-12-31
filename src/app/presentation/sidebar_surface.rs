@@ -30,35 +30,35 @@ use crate::ui::sidebar::SidebarFrame;
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub const TOUCH_HUD_DESIGN_W: f64 = 1280.0;
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub const TOUCH_HUD_DESIGN_H: f64 = 590.0;
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub const TOUCH_HUD_DESIGN_SCALE: (f64, f64) = (0.5, 1.25);
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 const TOUCH_HUD_RADAR_DESIGN_W: f64 = 190.0;
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 const TOUCH_HUD_RADAR_SIDEBAR_W: f64 = 168.0;
@@ -66,7 +66,7 @@ const TOUCH_HUD_RADAR_SIDEBAR_W: f64 = 168.0;
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub fn touch_hud_active() -> bool {
@@ -76,7 +76,7 @@ pub fn touch_hud_active() -> bool {
 #[cfg(not(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 )))]
 pub fn touch_hud_active() -> bool {
@@ -89,7 +89,7 @@ pub fn touch_hud_active() -> bool {
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub fn touch_hud_sidebar_percent(
@@ -101,6 +101,16 @@ pub fn touch_hud_sidebar_percent(
     }
     let window = platform.window.inner_size();
     let dpr = platform.window.scale_factor().max(0.5);
+    let frame_per_window = f64::from(frame_width.max(1)) / f64::from(window.width.max(1));
+    if TOUCH_HUD_PLAYS_CLASSIC {
+        let column_pt = if f64::from(window.width.min(window.height)) / dpr >= TOUCH_HUD_TABLET_MIN_PT {
+            TOUCH_HUD_TABLET_COLUMN_PT
+        } else {
+            TOUCH_HUD_PHONE_COLUMN_PT
+        };
+        let frame_px = column_pt * dpr * frame_per_window;
+        return Some(((frame_px / TOUCH_HUD_RADAR_SIDEBAR_W * 100.0).round() as u32).max(50));
+    }
     let (css_w, css_h) = (
         f64::from(window.width.max(1)) / dpr,
         f64::from(window.height.max(1)) / dpr,
@@ -109,9 +119,42 @@ pub fn touch_hud_sidebar_percent(
         .min(css_h / TOUCH_HUD_DESIGN_H)
         .clamp(TOUCH_HUD_DESIGN_SCALE.0, TOUCH_HUD_DESIGN_SCALE.1);
     let window_px = TOUCH_HUD_RADAR_DESIGN_W * scale * dpr;
-    let frame_px = window_px * f64::from(frame_width.max(1)) / f64::from(window.width.max(1));
+    let frame_px = window_px * frame_per_window;
     Some(((frame_px / TOUCH_HUD_RADAR_SIDEBAR_W * 100.0).round() as u32).max(50))
 }
+
+/// Whether a phone or tablet plays the side's original sidebar, floating at
+/// the right edge, rather than the overlay's radar beside its own build
+/// strip: iOS and Android do; only the browser page keeps its own lists.
+pub const TOUCH_HUD_PLAYS_CLASSIC: bool = cfg!(any(target_os = "ios", target_os = "android", target_env = "ohos"));
+
+/// How wide a tablet's original sidebar is, in points: its 60 by 48 pixel
+/// cameos come out about 71 by 57 points, a finger's size.
+#[cfg(any(
+    test,
+    feature = "test-support",
+    native_hud,
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+const TOUCH_HUD_TABLET_COLUMN_PT: f64 = 200.0;
+/// How wide a phone's, in points: five rows of cameos, about 46 by 37
+/// points each, fit a landscape phone's height.
+#[cfg(any(
+    test,
+    feature = "test-support",
+    native_hud,
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+const TOUCH_HUD_PHONE_COLUMN_PT: f64 = 130.0;
+/// The narrower side of a window, in points, from which the sidebar takes
+/// a tablet's width.
+#[cfg(any(
+    test,
+    feature = "test-support",
+    native_hud,
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+const TOUCH_HUD_TABLET_MIN_PT: f64 = 600.0;
 
 /// Whether HD art is on (`render::hd_switch`), and whether its debug tint is: the
 /// `VERA20K_HD_ART` capture override, else `[VERA] HdArt=`, which the Options
@@ -226,7 +269,7 @@ pub fn sidebar_frame_for(
 ) -> SidebarFrame {
     // The browser touch HUD sizes its radar to the page's overlay.
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     if let Some(percent) = touch_hud_sidebar_percent(platform, width) {
@@ -305,7 +348,9 @@ pub fn message_lane_view(
         .performance_overlay
         .message_top()
         .max(renderer.loadout_overlay_reach.rows());
-    #[cfg(target_os = "android")]
+    // The battle view fills the window, so the screen's rounded corner and
+    // its cutout sit over the lane's first rows: move it in by what they hide.
+    #[cfg(native_hud)]
     let (x, mut y) = {
         let window = platform.window.inner_size();
         let (dx, dy) = crate::util::display_insets::frame_offset(
@@ -314,7 +359,7 @@ pub fn message_lane_view(
         );
         (x + dx, y.max(tactical_y as i32 + top + dy))
     };
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(native_hud))]
     let mut y = y.max(tactical_y as i32 + top);
     // Keep at least the chat input and recent rows inside the tactical area on
     // small windows even when the performance overlay is tall.
@@ -465,7 +510,7 @@ impl SidebarSurface {
             );
             #[cfg(any(
                 test,
-                target_os = "android",
+                native_hud,
                 all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
             ))]
             let surface = if framed {
@@ -475,7 +520,7 @@ impl SidebarSurface {
             };
             #[cfg(not(any(
                 test,
-                target_os = "android",
+                native_hud,
                 all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
             )))]
             let _ = framed;
@@ -521,6 +566,11 @@ impl SidebarSurface {
         self.frame = frame;
         self.written_ui = None;
         self.place(queue);
+    }
+
+    /// Whether the sidebar surfaces have been drawn at least once.
+    pub fn has_drawn(&self) -> bool {
+        self.drawn.is_some()
     }
 
     /// What this frame must draw for `picture`, recording it as the one the
@@ -756,6 +806,23 @@ impl SidebarSurface {
             encoder,
             wgpu::LoadOp::Clear(clear),
             wgpu::LoadOp::Clear(crate::render::native_z::STORED_DEPTH_CLEAR),
+            wgpu::StoreOp::Store,
+        )
+    }
+
+    /// Single-pass redraw for a sidebar part whose depth is never read again.
+    pub fn begin_pass_final<'e>(
+        &self,
+        part: SidebarPart,
+        encoder: &'e mut wgpu::CommandEncoder,
+        clear: wgpu::Color,
+    ) -> wgpu::RenderPass<'e> {
+        self.begin_surface_pass(
+            part,
+            encoder,
+            wgpu::LoadOp::Clear(clear),
+            wgpu::LoadOp::Clear(crate::render::native_z::STORED_DEPTH_CLEAR),
+            wgpu::StoreOp::Discard,
         )
     }
 
@@ -764,7 +831,29 @@ impl SidebarSurface {
         part: SidebarPart,
         encoder: &'e mut wgpu::CommandEncoder,
     ) -> wgpu::RenderPass<'e> {
-        self.begin_surface_pass(part, encoder, wgpu::LoadOp::Load, wgpu::LoadOp::Load)
+        self.begin_surface_pass(
+            part,
+            encoder,
+            wgpu::LoadOp::Load,
+            wgpu::LoadOp::Load,
+            wgpu::StoreOp::Store,
+        )
+    }
+
+    /// Final load pass for a sidebar part: preserves depth test against prior
+    /// passes in the same redraw, then discards depth on store for TBDR GPUs.
+    pub fn begin_load_pass_final<'e>(
+        &self,
+        part: SidebarPart,
+        encoder: &'e mut wgpu::CommandEncoder,
+    ) -> wgpu::RenderPass<'e> {
+        self.begin_surface_pass(
+            part,
+            encoder,
+            wgpu::LoadOp::Load,
+            wgpu::LoadOp::Load,
+            wgpu::StoreOp::Discard,
+        )
     }
 
     /// Begin the pass that redraws `area` of the column in place: the rest of
@@ -779,6 +868,7 @@ impl SidebarSurface {
             encoder,
             wgpu::LoadOp::Load,
             wgpu::LoadOp::Clear(crate::render::native_z::STORED_DEPTH_CLEAR),
+            wgpu::StoreOp::Store,
         );
         pass.set_scissor_rect(x, y, width, height);
         pass
@@ -790,6 +880,7 @@ impl SidebarSurface {
         encoder: &'e mut wgpu::CommandEncoder,
         color: wgpu::LoadOp<wgpu::Color>,
         depth: wgpu::LoadOp<f32>,
+        depth_store: wgpu::StoreOp,
     ) -> wgpu::RenderPass<'e> {
         let surface = &self.part(part).surface;
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -808,7 +899,7 @@ impl SidebarSurface {
                 depth_ops: Some(wgpu::Operations {
                     load: depth,
                     // Depth orders the part's own layers only.
-                    store: wgpu::StoreOp::Store,
+                    store: depth_store,
                 }),
                 stencil_ops: None,
             }),
@@ -845,7 +936,7 @@ impl SidebarSurface {
     /// `setStroke(1, hudPalette.border)`).
     #[cfg(any(
         test,
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     pub fn composite_area(
@@ -863,9 +954,37 @@ impl SidebarSurface {
             .draw_framed(queue, pass, rect, touch_hud_frame(side));
     }
 
+    /// A tablet's floating original column, square against its edge and
+    /// `opacity` opaque, so the battlefield shows through it.
+    #[cfg(any(
+        native_hud,
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+    ))]
+    pub fn composite_translucent(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        scale: f32,
+        target: (u32, u32),
+        opacity: f32,
+    ) {
+        let rect = crate::app::renderer_state::scale_frame_rect(scale, target, self.frame.column());
+        self.column.surface.draw_framed(
+            queue,
+            pass,
+            rect,
+            crate::render::scaled_copy::RoundedFrame {
+                corner_radius: 0.0,
+                border_width: 0.0,
+                border_rgba: [0; 4],
+                opacity,
+            },
+        );
+    }
+
     /// The frame the surfaces are laid out for.
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     pub fn frame(&self) -> SidebarFrame {
@@ -878,7 +997,7 @@ impl SidebarSurface {
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub fn touch_hud_frame(side: &str) -> crate::render::scaled_copy::RoundedFrame {
@@ -898,7 +1017,7 @@ pub fn touch_hud_frame(side: &str) -> crate::render::scaled_copy::RoundedFrame {
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub const TOUCH_HUD_RADAR_FRAME: crate::render::scaled_copy::RoundedFrame =
@@ -906,7 +1025,16 @@ pub const TOUCH_HUD_RADAR_FRAME: crate::render::scaled_copy::RoundedFrame =
         corner_radius: 9.0,
         border_width: 1.0,
         border_rgba: [112, 165, 170, 150],
+        opacity: 1.0,
     };
+
+/// How much of the battlefield a tablet's floating original sidebar hides:
+/// the touch overlay keeps the picture behind its controls in view.
+#[cfg(any(
+    native_hud,
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+pub const TOUCH_HUD_COLUMN_OPACITY: f32 = 0.78;
 
 /// Scale a frame-space rect into target composition pixels, rounding inward
 /// (with a small epsilon so exact integers remain exact) so fractional scales
@@ -914,7 +1042,7 @@ pub const TOUCH_HUD_RADAR_FRAME: crate::render::scaled_copy::RoundedFrame =
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub fn area_to_target_rect(

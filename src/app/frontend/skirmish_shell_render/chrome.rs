@@ -6,7 +6,7 @@
 use crate::ui::shell::slide::{ColumnDraw, PanelArt};
 use crate::render::batch::SpriteInstance;
 use crate::render::shell_paint::{
-    paint_wide_lower_strip, push_column_frames, push_panel_art, push_right_panel_column,
+    push_column_frames, push_panel_art, push_right_panel_column,
 };
 pub use crate::render::shell_paint::{
     push_entry, push_entry_fitted, push_entry_grown, push_entry_native, push_entry_sized,
@@ -440,8 +440,8 @@ pub fn push_lower_strip_instance(
     atlas: &SkirmishShellChromeAtlas,
     layout: &SkirmishShellLayout,
 ) {
+    // A wide page has no lower strip: its picture runs to the window's foot.
     if layout.is_wide() {
-        push_wide_lower_strip_instances(out, atlas, layout);
         return;
     }
     if let Some(lower_strip) = lower_strip_entry(atlas, layout) {
@@ -451,24 +451,6 @@ pub fn push_lower_strip_instance(
             lower_strip_rect(layout, lower_strip),
             SHELL_LOWER_STRIP_DEPTH,
         );
-    }
-}
-
-/// A wide page's lower strip, across the window up to `layout`'s docked panel.
-pub fn push_wide_lower_strip_instances(
-    out: &mut Vec<SpriteInstance>,
-    atlas: &SkirmishShellChromeAtlas,
-    layout: &SkirmishShellLayout,
-) {
-    let entry = atlas.lower_side_large_lwscrnl;
-    if let Some(height) = entry.map(|entry| lower_strip_rect(layout, entry)) {
-        let strip = RectPx::new(0, height.y, layout.right_panel.top.x, height.h);
-        out.extend(paint_wide_lower_strip(
-            entry,
-            strip,
-            layout.scale,
-            SHELL_LOWER_STRIP_DEPTH,
-        ));
     }
 }
 

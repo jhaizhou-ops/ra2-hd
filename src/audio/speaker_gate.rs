@@ -80,7 +80,7 @@ fn gate_gain(gate: u8) -> f32 {
 }
 
 /// Speaker gain now, for the device callback.
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(own_audio_output))]
 pub(crate) fn speaker_gain() -> f32 {
     gate_gain(GATE.load(Ordering::Relaxed))
 }

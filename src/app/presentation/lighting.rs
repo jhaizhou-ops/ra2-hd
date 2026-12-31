@@ -1582,6 +1582,12 @@ use crate::sim::light_sources::{LightingEvent, PaletteUpdate};
 use crate::sim::radiation::RadSiteId;
 use crate::sim::scenario_session::ScenarioLightingState;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn next_lighting_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone)]
 pub struct MatchLighting {
@@ -1615,6 +1621,8 @@ pub struct MatchLighting {
     /// ColorScheme normal RGB survives a same-theater user load and menu
     /// return; fresh installs and a different Init_Theater recreate it.
     theater: Option<String>,
+    /// Monotonic revision bumped whenever `self.grid` is replaced or mutated.
+    revision: u64,
     /// Monotonic revision bumped whenever active point-light sources or
     /// detail-level visibility change, letting the smooth lightmap skip steady
     /// frames cleanly.
@@ -1636,6 +1644,7 @@ impl Default for MatchLighting {
             global_cells: Vec::new(),
             dimensions: [0; 2],
             theater: None,
+            revision: next_lighting_revision(),
             source_revision: 0,
         }
     }
@@ -1648,6 +1657,11 @@ impl MatchLighting {
 
     pub fn grid(&self) -> &CellLightGrid {
         &self.grid
+    }
+
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Ambient light still uses the world shader on maps without point lights.
@@ -1780,6 +1794,7 @@ impl MatchLighting {
                 self.profile.units,
             );
         }
+        self.revision = next_lighting_revision();
     }
 
     /// Light `sim`, another frame of the installed match, from its own state.
@@ -1866,6 +1881,7 @@ impl MatchLighting {
                     );
                     self.grid.set_constructor_alternate_rgb(*constructor_rgb);
                     self.scenario = Some(*state);
+                    self.revision = next_lighting_revision();
                 }
                 LightingEvent::RelightProfile {
                     cell_profile,
@@ -1876,6 +1892,7 @@ impl MatchLighting {
                         self.profile = scenario_profile(state, *cell_profile);
                     }
                     self.grid.set_constructor_alternate_rgb(*constructor_rgb);
+                    self.revision = next_lighting_revision();
                 }
             }
         }
@@ -1923,6 +1940,7 @@ impl MatchLighting {
         );
         update.gather_all();
         assert!(update.commit_into(&mut self.grid));
+        self.revision = next_lighting_revision();
     }
 
     /// A pass's work after its frame's ordered events ([`Self::apply_events`]),
@@ -2036,6 +2054,7 @@ impl MatchLighting {
             self.grid.reset_cell_converts(sim.palette_constructor_rgb());
             let mut dirty = self.global_cells.iter().copied().collect();
             self.commit_source_cells(terrain, &mut dirty);
+            self.revision = next_lighting_revision();
         }
     }
 

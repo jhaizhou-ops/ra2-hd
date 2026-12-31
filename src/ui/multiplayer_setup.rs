@@ -2100,8 +2100,9 @@ impl MultiplayerSetupLayout {
         }
         let base = |x, y, w, h| scale.scale_rect(RectPx::new(x, y, w, h));
         // The window in the shell's 800x600 pixels: on a wider one, the
-        // shell stands at its right edge and the spare width is at the left.
-        let window = scale.base_rect(scale.window());
+        // shell stands at its right edge and the spare width is at the left,
+        // inside what the screen shows.
+        let window = scale.base_rect(scale.safe_window());
         let left = window.x + ROOM_FRAME_W + ROOM_EDGE_GAP;
         let right = window.x + window.w - ROOM_RIGHT_PANEL_W - ROOM_MARGIN;
         let width = right - left;

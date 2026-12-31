@@ -12,17 +12,20 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 #[cfg(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-    target_os = "android"
+    target_os = "android",
+    target_os = "ios"
 ))]
 pub(crate) use vera20k_app_leaf::app::keyboard_shim;
 #[cfg(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-    target_os = "android"
+    target_os = "android",
+    target_os = "ios"
 ))]
 use keyboard_shim::KeyEventExtModifierSupplement;
 #[cfg(not(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-    target_os = "android"
+    target_os = "android",
+    target_os = "ios"
 )))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -56,7 +59,7 @@ pub(crate) use vera20k_app_leaf::app::cheat_rpc;
 pub(crate) use vera20k_app_input::app::cheat_panel_runtime;
 pub(crate) use vera20k_app_presentation::app::chrono_screen;
 #[cfg(any(
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub(crate) use vera20k_app_presentation::app::mobile_hud;
@@ -97,7 +100,7 @@ pub(crate) mod input_driver;
 
 /// Android's hardware pointing-device bridge (the JNI entry point in the
 /// `vera20k-android` cdylib).
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub use input::android_back;
 #[cfg(target_os = "android")]
 pub use input::android_mouse;
@@ -120,6 +123,12 @@ pub use vera20k_app_match::app::match_bootstrap;
 pub(crate) use vera20k_app_match::app::match_diagnostics;
 pub(crate) use vera20k_app_match::app::match_protocol;
 pub(crate) mod match_runtime;
+// The macOS app's import of the resource pack from the missing-game card.
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_pack_import;
+// The macOS app's application menu in the player's language.
+#[cfg(target_os = "macos")]
+mod mac_menu;
 pub(crate) mod menus_driver;
 pub(crate) use vera20k_app_leaf::app::mod_additions;
 pub(crate) use vera20k_app_leaf::app::mods;
@@ -213,7 +222,7 @@ pub(crate) use vera20k_app_presentation::app::ui_modules;
 pub(crate) use vera20k_app_leaf::app::ui_sound;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use vera20k_app_frontend::app::updater;
-#[cfg(any(target_os = "linux", all(test, tests_app)))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), all(test, tests_app)))]
 mod wayland_decorations;
 pub(crate) use vera20k_app_leaf::app::web_link;
 use vera20k_app_leaf::app::window_icon;
@@ -222,9 +231,9 @@ use vera20k_app_leaf::app::window_icon;
 /// this exact title, so `main` hands the same constant to
 /// `util::single_instance::acquire`.
 pub const WINDOW_TITLE: &str = if crate::rules::PHOBOS_ENABLED {
-    "VERA20K [Phobos]"
+    "Red Alert 2 [Phobos]"
 } else {
-    "VERA20K"
+    "Red Alert 2"
 };
 
 /// Identity stamp shared by the status screen and the telemetry capture. Not a
@@ -249,7 +258,9 @@ pub(crate) use state::{
 
 /// Top-level application. Implements winit's ApplicationHandler.
 pub struct App {
-    state: Option<AppState>,
+    /// Boxed: the state is hundreds of KB, more than an iOS device's 1 MB
+    /// main-thread stack holds beside the frames that hand it over.
+    state: Option<Box<AppState>>,
     /// Armed once `AppState` is installed on the client thread so unattached
     /// canonical writes to the process fallback cell cannot silently diverge
     /// multiplayer state.

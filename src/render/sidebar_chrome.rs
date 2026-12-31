@@ -1416,6 +1416,25 @@ fn build_theme_atlas(
     })
 }
 
+/// One picture of `theme`'s sidebar art in the generic SIDEBAR.PAL, from
+/// the side's archive chain, as straight RGBA: what the touch overlay dresses
+/// its keys in.
+#[cfg(any(
+    native_hud,
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+pub fn side_picture(
+    assets: &AssetManager,
+    theme: SidebarTheme,
+    name: &str,
+    frame: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let route = SidebarSideRoute::for_theme(assets, theme);
+    let palette = route.decode(SIDEBAR_PALETTE, |asset| decode_sidebar_palette(asset.bytes).ok())?;
+    let entry = route.render(name, &palette, frame)?;
+    Some((entry.width, entry.height, entry.rgba))
+}
+
 /// The main hue of RGBA `pictures`: the mean colour of the three 30° hue
 /// bands that hold the most of their bright, saturated pixels, raised to
 /// the strength of the stock side colours. Grey metal and shadow count for

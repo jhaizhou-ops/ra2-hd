@@ -31,6 +31,16 @@ pub enum Command {
         /// button is pressed again.
         #[serde(default)]
         lock: bool,
+        /// iOS's (and HarmonyOS's phone overlay's) order wheel: `attackMove`, `forceFire` or `forceMove` given
+        /// at once at this point, as `[x, y]` fractions of the window.
+        #[cfg(any(target_os = "ios", target_env = "ohos"))]
+        #[serde(default)]
+        at: Option<[f32; 2]>,
+    },
+    /// iOS's view distance strip: ease the camera's zoom to `to`.
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    Zoom {
+        to: f32,
     },
     /// Place the aimed building, or fire the aimed superweapon.
     Confirm,
@@ -91,8 +101,18 @@ pub enum Command {
     },
     Group {
         n: usize,
+        /// The selection becomes the team.
         #[serde(default)]
         assign: bool,
+        /// The selection joins the team.
+        #[serde(default)]
+        add: bool,
+        /// The team is dissolved.
+        #[serde(default)]
+        clear: bool,
+        /// The team is selected and the camera goes to it.
+        #[serde(default)]
+        center: bool,
     },
     SelectType {
         id: String,
@@ -168,7 +188,7 @@ impl Bridge {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 fn bridge<T>(f: impl FnOnce(&mut Bridge) -> T) -> T {
     // The activity and game loop are on different threads. No platform calls
     // are made while this lock is held.
@@ -179,7 +199,7 @@ fn bridge<T>(f: impl FnOnce(&mut Bridge) -> T) -> T {
         .unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 fn bridge<T>(f: impl FnOnce(&mut Bridge) -> T) -> T {
     thread_local! {
         static BRIDGE: std::cell::RefCell<Bridge> = std::cell::RefCell::default();
@@ -203,7 +223,7 @@ pub fn set_active(active: bool) {
 /// begins (`loading::transitions::install_world_presentation`): whether the
 /// attached overlay plays it. A change drops what the overlay was sent and
 /// shown, so it hides.
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, native_hud))]
 pub fn set_enabled(enabled: bool) {
     bridge(|bridge| {
         if bridge.off == !enabled {
@@ -220,6 +240,66 @@ pub fn set_enabled(enabled: bool) {
 /// Whether an overlay plays: attached, and not turned off.
 pub fn active() -> bool {
     bridge(|bridge| bridge.on())
+}
+
+/// Whether a phone or tablet plays: the original sidebar floating at the
+/// right edge, one finger drawing the select box and two moving the map, a
+/// long press adding to the selection, a two-finger tap cancelling. iOS and
+/// Android play alike; only the browser page keeps its own build lists
+/// beside the radar.
+pub const PHONE_PLAY: bool = cfg!(any(target_os = "ios", target_os = "android", target_env = "ohos"));
+
+/// Whether the overlay plays the side's original sidebar rather than
+/// showing only its radar beside its own build strip: a phone's overlay,
+/// while it plays.
+pub fn classic_sidebar() -> bool {
+    PHONE_PLAY && active()
+}
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    /// Whether the overlay takes the battlefield's long press that just took
+    /// hold (the phone overlay's order wheel); the finger is then its own.
+    fn vera_ios_long_press() -> bool;
+    /// Whether two fingers may pinch the zoom (not under the phone overlay,
+    /// which zooms from its strip).
+    fn vera_ios_pinch_allowed() -> bool;
+}
+
+/// iOS: whether the overlay takes a long press that rests off the player's
+/// own objects (`mobile_hud::long_press`): the rest of that touch is the
+/// overlay's.
+#[cfg(target_os = "ios")]
+pub fn long_press_claimed() -> bool {
+    // SAFETY: no arguments; the touch handlers that call this run on the main thread.
+    unsafe { vera_ios_long_press() }
+}
+
+/// iOS: whether a two-finger gesture may pinch the zoom.
+#[cfg(target_os = "ios")]
+pub fn pinch_allowed() -> bool {
+    // SAFETY: no arguments; the touch handlers that call this run on the main thread.
+    unsafe { vera_ios_pinch_allowed() }
+}
+
+/// HarmonyOS's ArkTS overlay answers the same two from flags it keeps.
+#[cfg(target_env = "ohos")]
+pub use crate::ohos_hud::{long_press_claimed, pinch_allowed};
+
+/// The host's short buzz for a long press that took hold on the battlefield
+/// (`mobile_hud::long_press`): iOS's Taptic Engine, Android's vibrator.
+static HAPTIC: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Set once by the host as its overlay is installed.
+pub fn set_haptic(hook: fn()) {
+    let _ = HAPTIC.set(hook);
+}
+
+#[cfg(native_hud)]
+pub fn haptic() {
+    if let Some(hook) = HAPTIC.get() {
+        hook();
+    }
 }
 
 pub fn state() -> String {
@@ -282,7 +362,7 @@ pub fn keep_picture(id: String, picture: Option<Rgba>) {
     });
 }
 
-#[cfg(target_os = "android")]
+#[cfg(native_hud)]
 pub fn clear_match_pictures() {
     bridge(|bridge| {
         bridge.pictures.clear();

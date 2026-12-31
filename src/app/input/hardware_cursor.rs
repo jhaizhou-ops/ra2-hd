@@ -27,6 +27,16 @@ pub use crate::app::state::platform::hardware_cursor::{
 };
 use crate::ui::game_screen::GameScreen;
 
+/// A phone or tablet: a finger needs no arrow under it, in a menu or over
+/// the battlefield, so the game's cursor shows only for an aimed
+/// superweapon's icon, which is the aim. On iOS winit reports a trackpad as
+/// touches too; Android's mouse and stylus come in as the mouse.
+pub fn finger_hides_cursor(input: &MatchInputState) -> bool {
+    cfg!(any(target_os = "ios", target_os = "android", target_env = "ohos"))
+        && input.cursor_from_touch()
+        && input.targeting_mode().is_none()
+}
+
 pub fn takes_shell_cursor(
     platform: &PlatformState,
     renderer: &RendererState,

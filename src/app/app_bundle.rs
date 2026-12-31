@@ -1,4 +1,6 @@
-//! Starting VERA20k from its macOS app bundle or its Linux AppImage.
+//! Starting VERA20k from its macOS app bundle or its Linux AppImage, and on
+//! iOS, whose every launch is from its app bundle: there the data folder is
+//! the app's Documents (`config::default_settings_dir`).
 //!
 //! Finder starts an app in `/`, and the bundle can be read-only: a mounted disk
 //! image, or a downloaded copy that macOS runs from a randomized location (App
@@ -15,7 +17,9 @@
 //! where players keep the game, and offers the folder it finds in one
 //! question; only when there is none, or the player wants another, does a
 //! folder chooser open. Where nothing can ask, the startup error screen asks
-//! the player to copy the game into the own game folder and start again.
+//! the player to copy the game into the own game folder and start again. The
+//! macOS app opens no chooser when nothing is found: the missing-game card
+//! takes the downloaded resource pack instead (`app::mac_pack_import`).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -68,6 +72,9 @@ fn data_folder() -> Option<PathBuf> {
         in_app_image(&executable, &app_dir)
             .then(|| crate::util::config::default_settings_dir().ok())
             .flatten()
+    } else if cfg!(target_os = "ios") {
+        // Every iOS launch is from its app bundle, whose own folder is read-only.
+        crate::util::config::default_settings_dir().ok()
     } else {
         None
     }
@@ -197,6 +204,11 @@ mod first_launch {
         fn choose(&mut self, start: Option<&Path>, retry: bool) -> Result<Option<PathBuf>>;
         /// Whether [`Player::choose`] can show a folder chooser at all.
         fn can_choose(&self) -> bool;
+        /// Whether a launch that found no game folder opens the chooser. The
+        /// macOS app leaves it to the missing-game card's import.
+        fn choose_when_none_found(&self) -> bool {
+            true
+        }
     }
 
     /// Make sure VERA.INI in the data folder names a Yuri's Revenge
@@ -268,6 +280,7 @@ mod first_launch {
                 Offer::ChooseAnother => None,
                 Offer::Quit => return Ok(false),
             },
+            None if !player.choose_when_none_found() => return Ok(true),
             None => None,
         };
         let folder = match offered {
@@ -662,6 +675,10 @@ mod first_launch {
         fn can_choose(&self) -> bool {
             true
         }
+
+        fn choose_when_none_found(&self) -> bool {
+            false
+        }
     }
 
     /// The desktop's question and folder chooser, from zenity (GNOME and most
@@ -897,6 +914,8 @@ mod tests {
             asked: Vec<String>,
             /// Like Linux without zenity or kdialog: no folder chooser.
             no_chooser: bool,
+            /// The macOS app's player, whose card imports the pack instead.
+            leaves_none_found_to_the_card: bool,
         }
 
         impl Player for Script {
@@ -913,6 +932,10 @@ mod tests {
 
             fn can_choose(&self) -> bool {
                 !self.no_chooser
+            }
+
+            fn choose_when_none_found(&self) -> bool {
+                !self.leaves_none_found_to_the_card
             }
         }
 
@@ -1056,6 +1079,41 @@ mod tests {
                 linux_game_folders(&home, Some(&home.join("Desktop")), &[]),
                 [steam, games, beside]
             );
+        }
+
+        /// The macOS app opens no chooser when nothing was found: the game
+        /// starts, and its missing-game card takes the resource pack. A found
+        /// folder is still offered.
+        #[test]
+        fn the_mac_app_leaves_a_launch_without_a_found_game_to_the_card() {
+            let fixture = Fixture::new();
+            let mut player = Script {
+                leaves_none_found_to_the_card: true,
+                ..Script::default()
+            };
+            assert!(fixture.ensure(&[], &mut player));
+            assert!(player.asked.is_empty());
+            assert!(!fixture.data.join("VERA.INI").exists());
+
+            let mut offered = Script {
+                offers: vec![Offer::Use],
+                leaves_none_found_to_the_card: true,
+                ..Script::default()
+            };
+            assert!(fixture.ensure(&[fixture.game.as_path()], &mut offered));
+            assert_eq!(fixture.load().paths.ra2_dir, fixture.game);
+        }
+
+        /// The pack import names its unpacked game folder the way the first
+        /// launch's chooser does: in the data folder's VERA.INI.
+        #[test]
+        fn writing_the_game_folder_starts_the_profile_in_the_data_folder() {
+            let fixture = Fixture::new();
+            crate::util::config::select_game_folder(&fixture.data, &fixture.game).unwrap();
+            assert!(fixture.data.join("VERA.INI").exists());
+            let config = fixture.load();
+            assert_eq!(config.paths.ra2_dir, fixture.game);
+            assert_eq!(config.paths.settings_dir(), fixture.data);
         }
 
         #[test]

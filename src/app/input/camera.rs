@@ -177,9 +177,14 @@ pub fn restore_tactical_view(
     input.set_camera_position(point.0, point.1);
 }
 
-/// Keep the saved view distance while any available zoom control is enabled.
+/// Keep the saved view distance while any available zoom control is enabled:
+/// the wheel, the touch pinch or the native overlay's own view distance strip.
 pub fn player_zooms(settings: &RetailOptionsProfile) -> bool {
-    settings.mouse_wheel_zoom() || (cfg!(target_os = "android") && settings.pinch_zoom())
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    if crate::touch_hud::active() {
+        return true;
+    }
+    settings.mouse_wheel_zoom() || (cfg!(native_hud) && settings.pinch_zoom())
 }
 
 /// Restore the local camera transaction before the map-specific clamp. The
@@ -2410,8 +2415,9 @@ fn wheel_zoom_at(
 /// The map point under the fingers' previous centroid lands under the new
 /// one at the zoom times the spread's change, so both fingers stay on the
 /// map points they put down on until a zoom limit or the map edge stops the
-/// view. Android's pinch setting applies with either sidebar. Other
-/// touchscreens keep two-finger panning.
+/// view. The pinch setting applies with either sidebar on the touch HUD's
+/// platforms (Android, iOS, HarmonyOS). Other touchscreens keep two-finger
+/// panning.
 // Its caller is the touch handler, which Linux builds without.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn apply_touch_pinch(
@@ -2443,7 +2449,7 @@ pub fn apply_touch_pinch(
     {
         return;
     }
-    let pinch = if cfg!(target_os = "android") && settings.pinch_zoom() {
+    let pinch = if cfg!(native_hud) && settings.pinch_zoom() {
         pinch
     } else {
         crate::app::input::touch::Pinch {
@@ -2493,6 +2499,10 @@ pub fn pan_window_pixels(input: &mut MatchInputState, frame_scale: f32, dx: f32,
     let (x, y) = (dx / scale, dy / scale);
     input.offset_zoom_anchor_world(x, y);
     set_camera_position(input, (input.camera_x() + x, input.camera_y() + y));
+    // A finger pan scrolls the view as much as the edge does: the redraw
+    // gate's high-refresh scroll (`scrolling`) follows it on HarmonyOS.
+    #[cfg(target_env = "ohos")]
+    input.edge_scroll_mut().note_scrolled();
 }
 
 /// [`apply_touch_pinch`] on the camera alone. The fingers are in window
@@ -3368,14 +3378,22 @@ fn camera_viewport(
     sw: f32,
     sh: f32,
 ) -> (u32, u32, u32, u32) {
-    crate::app::presentation::sidebar_surface::sidebar_frame_for(
+    let frame = crate::app::presentation::sidebar_surface::sidebar_frame_for(
         platform,
         settings,
         world.sidebar_layout_spec,
         sw as u32,
         sh as u32,
-    )
-    .tactical_rect()
+    );
+    // A phone's touch HUD floats the original sidebar over the battlefield's
+    // right edge: the camera scrolls that much further, so the map's own
+    // right edge can clear it as it clears a docked sidebar.
+    #[cfg(native_hud)]
+    if crate::touch_hud::classic_sidebar() {
+        let (x, y, w, h) = frame.tactical_rect();
+        return (x, y, w.saturating_sub(frame.column().2).max(w / 2), h);
+    }
+    frame.tactical_rect()
 }
 
 /// The current normalized MapClass LocalSize and its revision, read from the

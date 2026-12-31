@@ -1,0 +1,23 @@
+--- a/src/platform_impl/ohos/mod.rs
++++ b/src/platform_impl/ohos/mod.rs
+@@ -143,6 +143,10 @@
+ 
+ const GLOBAL_WINDOW: WindowId = WindowId::from_raw(0);
+ static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
++
++/// ArkUI also delivers a mouse's left button as a touch, whose id is this plus the button. The
++/// mouse event says the same press, so an app would see every click twice. Fingers count from 0.
++const MOUSE_TOUCH_ID: i32 = 1000;
+ 
+ #[derive(Debug)]
+ struct InputState {
+@@ -919,6 +923,9 @@
+     ) where
+         F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
+     {
++        if raw_finger_id >= MOUSE_TOUCH_ID {
++            return;
++        }
+         self.update_window_drag(
+             PhysicalPosition::new(f64::from(x), f64::from(y)),
+             matches!(action, TouchEvent::Up | TouchEvent::Cancel),

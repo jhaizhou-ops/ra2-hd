@@ -570,14 +570,6 @@ pub fn render_wol_page(
         (!is_wide).then_some(page.lower_strip),
         screen_w,
     ));
-    if is_wide {
-        sprites.extend(shell_paint::paint_wide_lower_strip(
-            main_chrome.lower_side_large_lwscrnl,
-            page.lower_strip,
-            scale,
-            shell_paint::CHROME_DEPTH,
-        ));
-    }
     if top_panel {
         let art = match &wave {
             Some(wave) => wave.panel_art(),

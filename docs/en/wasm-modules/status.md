@@ -107,7 +107,7 @@ module (merge timers into one function).
   deletes the namespaces of removed worktrees, binaries included.
 - Mods go in the user data folder (`~/Library/Application Support/VERA20k/Mods/<Name>/`
   on macOS) as `mod.ini` plus `rules.wasm`; start with `vera20k --mod <Name>`. A mod
-  that failed to start is skipped once on the next start (crash guard).
+  whose start died is tried again on the next start, with no notice.
 - Module `log` lines appear in the chat list (8 per frame) and in `logs/ra2.log`
   under target `ext_module`.
 

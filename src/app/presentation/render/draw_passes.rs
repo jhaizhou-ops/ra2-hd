@@ -10,7 +10,9 @@ use crate::app::PlatformState;
 use crate::app::frontend::shell_art::ShellArt;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::instances::{CellBodyAtlas, CellBodyDraw};
-use crate::app::presentation::sidebar_render::{begin_main_load_pass, begin_main_pass};
+use crate::app::presentation::sidebar_render::{
+    begin_main_load_pass, begin_main_pass, begin_main_ui_pass,
+};
 use crate::app::presentation::sidebar_surface::{
     SIDEBAR_STREAMS, SidebarPart, SidebarPicture, SidebarRedraw, TEXT_LAYERS, VIEWPORT_OUTLINE,
 };
@@ -326,7 +328,7 @@ fn draw_sidebar_surface(
         );
     }
     // The production HOLD label6AA014 is the only text after the clock.
-    let mut pass = surface.begin_load_pass(SidebarPart::Column, encoder);
+    let mut pass = surface.begin_load_pass_final(SidebarPart::Column, encoder);
     if let Some([x, y, width, height]) = minimap_area {
         pass.set_scissor_rect(x, y, width, height);
     }
@@ -362,7 +364,7 @@ fn draw_sidebar_surface(
     }
 
     // The bottom command bar (6D0A20) shares the chrome art.
-    let mut pass = surface.begin_pass(SidebarPart::Bar, encoder, super::CLEAR_COLOR);
+    let mut pass = surface.begin_pass_final(SidebarPart::Bar, encoder, super::CLEAR_COLOR);
     draw_pooled_with_camera(
         &mut pass,
         batch,
@@ -567,13 +569,10 @@ pub(super) fn dispatch_draw_passes<S>(
                 atlases
                     .tile_atlas()
                     .map_or(0, |atlas| atlas.hd_generation()),
-                overlay_atlas
-                    .map_or(0, |atlas| atlas.hd_generation())
-                    .wrapping_add(
-                        atlases
-                            .bridge_atlas()
-                            .map_or(0, |atlas| atlas.hd_generation() << 32),
-                    ),
+                overlay_atlas.map_or(0, |atlas| atlas.hd_generation()),
+                atlases
+                    .bridge_atlas()
+                    .map_or(0, |atlas| atlas.hd_generation()),
             ],
             targets: [view.texture().clone(), world_depth.texture().clone()],
         };
@@ -1078,7 +1077,42 @@ pub(super) fn dispatch_draw_passes<S>(
     renderer
         .terrain_draw_renderer
         .draw_surface_lines(encoder, view, &[data.surface_effects]);
-    let mut pass = begin_main_load_pass(encoder, view, &world_depth);
+    // Pure-CPU prep for Step 11 hoisted ahead of Step 10 so Step 10 (non-depth
+    // passthrough draws: beacons, drag, rally2, placement, target_lines, sparkles)
+    // and Step 11 (screen-fixed UI & sidebar composite) share one single TBDR
+    // `begin_main_ui_pass` (Clear+Discard depth, zero DRAM depth load/store)
+    // whenever no depth-reading `tactical_lines` or radar air beams follow.
+    // The Surrender box (`prepare_surrender`) needs the renderer itself, so
+    // no draw after this reads the posed voxels.
+    let surrender_overlay =
+        (!replay_hide_ui).then(|| prepare_surrender(renderer, match_state.as_view()));
+    let frame_depth = renderer.depth_target.view();
+    let health_cameras = data
+        .object_layers
+        .iter()
+        .any(|layer| !layer.frame_health.is_empty())
+        .then(|| {
+            renderer.batch_renderer.create_frame_world_cameras(
+                renderer.gpu.device(),
+                renderer.batch_renderer.camera_uniform().zoom,
+                (!match_state.sandbox_full_visibility())
+                    .then_some(match_state.match_presentation.atlases().shroud_buffer())
+                    .flatten(),
+            )
+        });
+    let pool: &InstanceBufferPool = &renderer.instance_pool;
+    let air_beams = match_state
+        .match_presentation
+        .radar_coverage()
+        .moment()
+        .selection
+        .is_some_and(|radar| radar.air_beams.iter().any(Option::is_some));
+    let keep_world_depth = air_beams || !data.tactical_lines.is_empty();
+    let mut pass = if keep_world_depth {
+        begin_main_load_pass(encoder, view, &world_depth)
+    } else {
+        begin_main_ui_pass(encoder, view, frame_depth)
+    };
     pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
 
     // Ares Tactical_Draw_FlyingStrings hooks 6D4684, right after the radial
@@ -1232,7 +1266,11 @@ pub(super) fn dispatch_draw_passes<S>(
                     buffer,
                     count,
                 );
-                pass = begin_main_load_pass(encoder, view, &world_depth);
+                pass = if keep_world_depth {
+                    begin_main_load_pass(encoder, view, &world_depth)
+                } else {
+                    begin_main_ui_pass(encoder, view, frame_depth)
+                };
                 pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
             }
         }
@@ -1250,7 +1288,11 @@ pub(super) fn dispatch_draw_passes<S>(
         renderer
             .terrain_draw_renderer
             .draw_surface_lines(encoder, view, &[data.tactical_lines]);
-        pass = begin_main_load_pass(encoder, view, &world_depth);
+        pass = if air_beams {
+            begin_main_load_pass(encoder, view, &world_depth)
+        } else {
+            begin_main_ui_pass(encoder, view, frame_depth)
+        };
         pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
     }
     // --- Step 10.5: PixelFX water/ore sparkles ---
@@ -1271,29 +1313,20 @@ pub(super) fn dispatch_draw_passes<S>(
         );
     }
 
-    renderer.radar_coverage.draw_air_beams(&mut pass);
+    if air_beams {
+        renderer.radar_coverage.draw_air_beams(&mut pass);
+        // The last battlefield draw that reads the world's Z.
+        drop(pass);
+        pass = begin_main_ui_pass(encoder, view, frame_depth);
+        pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
+    }
     // Contacts lie above terrain effects, but the deferred health strips,
     // map border and screen controls remain on top of them.
     if renderer.radar_coverage.has_contacts() {
         renderer.radar_coverage.draw_contacts(&mut pass);
     }
-    drop(pass);
-    let frame_depth = renderer.depth_target.view();
-    let health_cameras = data
-        .object_layers
-        .iter()
-        .any(|layer| !layer.frame_health.is_empty())
-        .then(|| {
-            renderer.batch_renderer.create_frame_world_cameras(
-                renderer.gpu.device(),
-                renderer.batch_renderer.camera_uniform().zoom,
-                (!match_state.sandbox_full_visibility())
-                    .then_some(match_state.match_presentation.atlases().shroud_buffer())
-                    .flatten(),
-            )
-        });
-    let mut pass = begin_main_load_pass(encoder, view, frame_depth);
-    pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
+    // Every world/depth/destination operation is done; continue directly in the
+    // already-open `begin_main_ui_pass` (scissor is still tactical `[tac_x..tac_h]`).
     if let Some(cameras) = &health_cameras {
         for (layer, objects) in data.object_layers.iter().enumerate() {
             super::object_extras::draw_frame_health(
@@ -1443,46 +1476,58 @@ pub(super) fn dispatch_draw_passes<S>(
     );
 
     // Original4F4480's53BAE0 gate skips tactical redraw during ChronoScreen,
-    // but sidebar/UI still follow. Surface stores therefore precede chrome.
-    drop(pass);
-    let bar_under = crate::app::presentation::sidebar_surface::sidebar_frame(
-        platform,
-        settings,
-        renderer,
-        screen,
-        match_state.match_presentation.sidebar_layout_spec(),
-    )
-    .places()
-    .bar == Some(crate::ui::sidebar::Edge::Bottom);
-    // The warp turns the battlefield's rows at the composition's pixels; the
-    // bar's rows under it are the frame's 32, scaled.
-    match_state
-        .match_presentation
-        .effects_mut()
-        .chrono_screen_mut()
-        .draw_tactical(
-        &renderer.gpu,
-        encoder,
-        renderer.game_frame_texture(),
-        [tac_x, tac_y, tac_w, tac_h],
-        bar_under.then(|| {
-            (crate::ui::sidebar::BOTTOM_STRIP_HEIGHT_PX as f32
-                * renderer.frame_scale(screen))
-            .round() as u32
-        }),
-    );
-    // Screen-fixed chrome is withheld as a whole for a HUD-free replay video:
-    // the sidebar copy, messages, tooltips and window-level text all follow
-    // here. Tactical drawing above is untouched.
-    if replay_hide_ui {
-        return;
-    }
-    let surrender_overlay = prepare_surrender(renderer, match_state.as_view());
-    let frame_depth = renderer.depth_target.view();
-    let pool: &InstanceBufferPool = &renderer.instance_pool;
-    let mut pass = begin_main_load_pass(encoder, view, frame_depth);
-
+    // but sidebar/UI still follow. Only split the render pass when ChronoScreen
+    // is actually active so normal frames avoid an unnecessary TBDR store/load.
     let (target_width, target_height) = renderer.composition_size(screen);
+    if match_state
+        .match_presentation
+        .effects()
+        .chrono_screen()
+        .active()
+    {
+        drop(pass);
+        let bar_under = crate::app::presentation::sidebar_surface::sidebar_frame(
+            platform,
+            settings,
+            renderer,
+            screen,
+            match_state.match_presentation.sidebar_layout_spec(),
+        )
+        .places()
+        .bar == Some(crate::ui::sidebar::Edge::Bottom);
+        // The warp turns the battlefield's rows at the composition's pixels; the
+        // bar's rows under it are the frame's 32, scaled.
+        match_state
+            .match_presentation
+            .effects_mut()
+            .chrono_screen_mut()
+            .draw_tactical(
+                &renderer.gpu,
+                encoder,
+                renderer.game_frame_texture(),
+                [tac_x, tac_y, tac_w, tac_h],
+                bar_under.then(|| {
+                    (crate::ui::sidebar::BOTTOM_STRIP_HEIGHT_PX as f32
+                        * renderer.frame_scale(screen))
+                    .round() as u32
+                }),
+            );
+        // Screen-fixed chrome is withheld as a whole for a HUD-free replay video:
+        // the sidebar copy, messages, tooltips and window-level text all follow
+        // here. Tactical drawing above is untouched.
+        if replay_hide_ui {
+            return;
+        }
+        pass = begin_main_ui_pass(encoder, view, frame_depth);
+    } else {
+        if replay_hide_ui {
+            drop(pass);
+            return;
+        }
+        let chrome_rect = [0, 0, target_width, target_height];
+        pass.set_scissor_rect(chrome_rect[0], chrome_rect[1], chrome_rect[2], chrome_rect[3]);
+    }
+
     // Rolling numbers stay over the battlefield effects and under the
     // fixed controls, tooltips and surrender dialog.
     let kratos = crate::app::shell_rules::active_rules(
@@ -1528,8 +1573,7 @@ pub(super) fn dispatch_draw_passes<S>(
     // --- Screen-fixed UI: sidebar, messages, tooltips, cursor — UI camera (zoom=1.0) ---
     // Chrome owns the whole window: the sidebar column, the message list that
     // starts at the tactical origin, tooltips, and the cursor, which the native
-    // engine draws over both regions. Release the tactical scissor before any of
-    // it goes down.
+    // engine draws over both regions.
     //
     // SidebarClass::BlitToScreen @ 0x006A70E0: the sidebar's surface, drawn
     // before this pass (`draw_sidebar_surface`), goes to the right-hand
@@ -1549,21 +1593,27 @@ pub(super) fn dispatch_draw_passes<S>(
         if let Some(surface) = renderer.sidebar_surface.as_ref() {
             // The touch HUD's floating column shows only its radar.
             #[cfg(any(
-                target_os = "android",
+                native_hud,
                 all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
             ))]
             let hud_area = crate::app::mobile_hud::column_copy_area(
                 &match_state.match_presentation,
                 surface.frame(),
             );
+            // A tablet's original column floats over the battlefield, translucent.
+            #[cfg(any(
+                native_hud,
+                all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+            ))]
+            let translucent = crate::app::mobile_hud::classic_sidebar();
             #[cfg(not(any(
-                target_os = "android",
+                native_hud,
                 all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
             )))]
             let hud_area: Option<crate::ui::sidebar::Rect> = None;
             match hud_area {
                 #[cfg(any(
-                    target_os = "android",
+                    native_hud,
                     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
                 ))]
                 Some(area) => surface.composite_area(
@@ -1580,6 +1630,17 @@ pub(super) fn dispatch_draw_passes<S>(
                             match_state.sim_runtime.rules(),
                         ),
                     ),
+                ),
+                #[cfg(any(
+                    native_hud,
+                    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+                ))]
+                None if translucent => surface.composite_translucent(
+                    renderer.gpu.queue(),
+                    &mut pass,
+                    renderer.frame_scale(screen),
+                    (target_width, target_height),
+                    crate::app::presentation::sidebar_surface::TOUCH_HUD_COLUMN_OPACITY,
                 ),
                 _ => surface.composite(
                     &mut pass,
@@ -1866,7 +1927,7 @@ pub(super) fn dispatch_draw_passes<S>(
                     panels,
                     runs,
                 );
-                pass = begin_main_load_pass(encoder, view, frame_depth);
+                pass = begin_main_ui_pass(encoder, view, frame_depth);
                 pass.set_scissor_rect(0, 0, target_width, target_height);
             }
             None => crate::app::ui_modules::paint::draw(
@@ -1909,7 +1970,7 @@ pub(super) fn dispatch_draw_passes<S>(
                     overlay,
                     runs,
                 );
-                pass = begin_main_load_pass(encoder, view, frame_depth);
+                pass = begin_main_ui_pass(encoder, view, frame_depth);
                 pass.set_scissor_rect(0, 0, target_width, target_height);
             }
             None => crate::app::ui_modules::paint::draw(
@@ -1934,7 +1995,9 @@ pub(super) fn dispatch_draw_passes<S>(
         }
     }
     // Tournament surrender confirmation over the live battlefield.
-    draw_surrender(&surrender_overlay, &mut pass, renderer, shell_art, screen);
+    if let Some(surrender_overlay) = surrender_overlay.as_ref() {
+        draw_surrender(surrender_overlay, &mut pass, renderer, shell_art, screen);
+    }
     // Active YR ScreenCaptureCommandClass::Execute (0x00537BC0) hides
     // WWMouse while copying the already-presented client. This frame keeps
     // every completed UI/sidebar surface and no cursor: the cursor goes over
@@ -1961,10 +2024,10 @@ pub fn draw_software_cursor(
     view: &wgpu::TextureView,
     cursor: Option<crate::app::presentation::ui_overlays::SoftwareCursorDraw>,
 ) {
-    let Some(texture) = cursor.and_then(|draw| software_cursor_texture(presentation, draw)) else {
+    let Some(texture) = cursor.and_then(|draw| software_cursor_texture(renderer, presentation, draw)) else {
         return;
     };
-    let mut pass = begin_main_load_pass(encoder, view, renderer.depth_target.surface_view());
+    let mut pass = begin_main_ui_pass(encoder, view, renderer.depth_target.surface_view());
     pass.set_scissor_rect(
         0,
         0,

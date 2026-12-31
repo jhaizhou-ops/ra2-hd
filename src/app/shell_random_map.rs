@@ -1692,7 +1692,7 @@ pub fn handle_random_map_setup_mouse_up(
                                     log::info!("Map code from VERA20k {made_by}; this is {this}");
                                     (
                                         "VERA:RandomMapExtraCodeOtherVersion",
-                                        "Code read. It is from another VERA20k version, so the map may differ",
+                                        "Code read. It is from another game version, so the map may differ",
                                     )
                                 }
                             }

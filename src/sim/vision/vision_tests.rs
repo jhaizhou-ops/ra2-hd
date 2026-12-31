@@ -223,3 +223,44 @@ fn reveal_spiral_and_border_match_original_startup_table() {
         );
     }
 }
+
+#[test]
+fn effective_view_generation_is_per_owner_and_ignores_unrelated_bumps() {
+    let mut interner = StringInterner::new();
+    let p1 = interner.intern("Player");
+    let p2 = interner.intern("Enemy");
+    let mut fog = FogState::new(16, 16);
+    fog.set_ground_bits_for_test(p1, 4, 4, GROUND_VISIBLE | GROUND_OPEN);
+    fog.set_ground_bits_for_test(p2, 12, 12, GROUND_VISIBLE | GROUND_OPEN);
+
+    let mut mirror = fog.presentation_copy(Some(p1), FogState::new(16, 16));
+    let rev_p1_initial = mirror.effective_view_generation(Some(p1));
+
+    // Unrelated view_generation bump + enemy fog change must not invalidate p1.
+    fog.bump_view_generation();
+    fog.set_ground_bits_for_test(p2, 11, 11, GROUND_VISIBLE | GROUND_OPEN);
+    mirror = fog.presentation_copy(Some(p1), mirror);
+    assert_eq!(
+        mirror.effective_view_generation(Some(p1)),
+        rev_p1_initial,
+        "unchanged local owner fog must keep its effective_view_generation"
+    );
+
+    // Rewriting identical bits on p1 must not spuriously advance effective_view_generation.
+    fog.set_ground_bits_for_test(p1, 4, 4, GROUND_VISIBLE | GROUND_OPEN);
+    mirror = fog.presentation_copy(Some(p1), mirror);
+    assert_eq!(
+        mirror.effective_view_generation(Some(p1)),
+        rev_p1_initial,
+        "idempotent rewrite of local owner fog must not bump effective_view_generation"
+    );
+
+    // Mutating p1 must immediately advance p1's effective_view_generation.
+    fog.set_ground_bits_for_test(p1, 5, 5, GROUND_VISIBLE | GROUND_OPEN);
+    mirror = fog.presentation_copy(Some(p1), mirror);
+    assert_ne!(
+        mirror.effective_view_generation(Some(p1)),
+        rev_p1_initial,
+        "local owner fog change must immediately invalidate"
+    );
+}

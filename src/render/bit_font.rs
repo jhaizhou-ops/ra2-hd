@@ -373,9 +373,12 @@ impl BitFont {
     }
 
     /// Start a frame: the glyph atlas may empty or grow here, never while
-    /// instances that sample it are being built.
-    pub fn begin_frame(&mut self, device: &wgpu::Device, batch: &BatchRenderer) {
+    /// instances that sample it are being built. `smooth`: VERA's HD art
+    /// draws glyphs smooth at the window's pixels this frame
+    /// (`TextEngine::set_smooth`).
+    pub fn begin_frame(&mut self, device: &wgpu::Device, batch: &BatchRenderer, smooth: bool) {
         let engine = self.engine.get_mut();
+        engine.set_smooth(smooth);
         engine.begin_frame(Some((device, batch)));
         if let Some(texture) = engine.atlas_texture() {
             self.atlas_texture = Some(texture.clone());

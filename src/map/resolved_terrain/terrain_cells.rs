@@ -615,6 +615,11 @@ impl TerrainCells {
         self.recalc_noop_memo.clear();
     }
 
+    #[inline]
+    pub(super) fn revision(&self) -> u64 {
+        self.cells.revision()
+    }
+
     pub(super) fn writes(&self) -> u64 {
         self.loading
             .as_ref()

@@ -326,6 +326,9 @@ pub struct MatchInputState {
     /// The browser touch HUD's force-fire button: the next order is given as
     /// with Ctrl held (`dispatch::is_ctrl_held`). Never set elsewhere.
     touch_force_fire: bool,
+    /// The touch HUD's force-move button: the next order is given as with
+    /// Alt held (`dispatch::is_alt_held`). Never set elsewhere.
+    touch_force_move: bool,
     unit_target: Option<UnitTarget>,
     /// The command bar's attack-move toggle (VERA): while on, every order
     /// that would move attack-moves, as if the attack-move chord were held;
@@ -906,6 +909,15 @@ impl MatchInputState {
                 (self.cursor_x, self.cursor_y) =
                     zoom.map_or(point, |to| to.window_to_source(point.0, point.1));
             } else {
+                // A save loaded from the menu installs no position: the menu's
+                // window pixels lie past a zoomed frame's edge, and the view
+                // would scroll to the map's corner until the mouse moves.
+                if let Some(to) = zoom
+                    && self.last_cursor_window == Some((self.cursor_x, self.cursor_y))
+                {
+                    (self.cursor_x, self.cursor_y) =
+                        to.window_to_source(self.cursor_x, self.cursor_y);
+                }
                 self.reset_window_cursor_motion();
             }
             self.cursor_zoom = zoom;
@@ -1113,7 +1125,7 @@ impl MatchInputState {
     }
 
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     pub fn set_touch_force_fire(&mut self, armed: bool) {
@@ -1121,6 +1133,21 @@ impl MatchInputState {
             self.cancel_unit_target();
         }
         self.touch_force_fire = armed;
+    }
+
+    pub fn touch_force_move(&self) -> bool {
+        self.touch_force_move
+    }
+
+    #[cfg(any(
+        native_hud,
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+    ))]
+    pub fn set_touch_force_move(&mut self, armed: bool) {
+        if armed {
+            self.cancel_unit_target();
+        }
+        self.touch_force_move = armed;
     }
 
     pub fn queued_order_mode(&self) -> crate::app::types::OrderMode {
@@ -1162,6 +1189,7 @@ impl MatchInputState {
         self.cancel_unit_target();
         self.queued_order_mode = crate::app::types::OrderMode::Move;
         self.touch_force_fire = false;
+        self.touch_force_move = false;
     }
 
     /// Touch Force Fire acts like Ctrl on the battlefield only. It must
@@ -1463,6 +1491,7 @@ impl MatchInputState {
             minimap_drag: false,
             touch_mapper: crate::app::input::touch::TouchMouseMapper::new(),
             touch_force_fire: false,
+            touch_force_move: false,
             unit_target: None,
             attack_move_mode: false,
             cursor_from_touch: false,

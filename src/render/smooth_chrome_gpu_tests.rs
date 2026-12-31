@@ -46,6 +46,20 @@ impl Renderer {
         window: [u32; 2],
         smooth: bool,
     ) -> Vec<[u8; 4]> {
+        self.draw_with_twin(page, page_size, None, quad, window, smooth)
+    }
+
+    /// [`Self::draw`], with `twin` (premultiplied encoded RGBA at twice
+    /// `page_size`) as the page's HD twin, drawn as HD art draws one.
+    fn draw_with_twin(
+        &self,
+        page: &[[u8; 4]],
+        page_size: [u32; 2],
+        twin: Option<&[[u8; 4]]>,
+        quad: SpriteInstance,
+        window: [u32; 2],
+        smooth: bool,
+    ) -> Vec<[u8; 4]> {
         let target = |format, usage| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 texture_binding_view_dimension: None,
@@ -99,6 +113,27 @@ impl Renderer {
             1.0,
             DepthAxis::NONE,
         );
+        let twin = twin.map(|texels| {
+            let size = page_size.map(|side| side * 2);
+            let twin = crate::render::hd_art::create_twin_texture(
+                &self.device,
+                "twin",
+                size,
+                crate::render::hd_art::TWIN_LEVELS,
+            );
+            crate::render::hd_art::write_twin(
+                &self.queue,
+                &twin,
+                [0, 0],
+                size,
+                texels.as_flattened(),
+            );
+            self.batch.create_chrome_hd_binding(
+                &self.device,
+                &twin.create_view(&Default::default()),
+                &texture.source_indices,
+            )
+        });
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -123,8 +158,18 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        self.batch
-            .draw_chrome(&mut pass, &texture, &buffer, 1, smooth);
+        match &twin {
+            Some(twin) => self.batch.draw_passthrough_group(
+                &mut pass,
+                twin,
+                &buffer,
+                self.batch.surface_camera_bind_group(),
+                0..1,
+            ),
+            None => self
+                .batch
+                .draw_chrome(&mut pass, &texture, &buffer, 1, smooth),
+        }
         drop(pass);
         let readback = PendingTextureReadback::encode(
             &self.device,
@@ -276,4 +321,97 @@ fn a_staircase_too_faint_to_see_keeps_its_corners() {
     // 225 is 0.132 from white, over it: 1 - 0.3 x 0.132 = 0.96, stored as 246.
     let rounded = corner_of_white(225);
     assert!(close(rounded, [246; 3]), "{rounded:?}");
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn an_hd_twin_keeps_a_translucent_pixel_translucent() {
+    let renderer = Renderer::new();
+    // A client theme's red at half cover (alpha 128) beside opaque blue and a
+    // clear pixel, drawn at the twin's own size over black.
+    let page = [[255, 0, 0, 128], BLUE, CLEAR];
+    let premultiplied = |[r, g, b, a]: [u8; 4]| {
+        let times = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+        [times(r), times(g), times(b), a]
+    };
+    let twin: Vec<[u8; 4]> = (0..2)
+        .flat_map(|_| page.iter().flat_map(|&p| [premultiplied(p); 2]))
+        .collect();
+    let draw = |twin| {
+        renderer.draw_with_twin(
+            &page,
+            [3, 1],
+            twin,
+            quad([6.0, 2.0], [0.0, 0.0], [1.0, 1.0]),
+            [6, 2],
+            false,
+        )
+    };
+    let shown = draw(Some(&twin));
+    // Encoded red 255 at cover 128/255 over black: 0.502 of red's light,
+    // stored as 188, as the page's own 1x texel draws it.
+    let page_drawn = draw(None);
+    assert!(close(page_drawn[0], [188, 0, 0]), "{:?}", page_drawn[0]);
+    assert!(close(shown[0], [188, 0, 0]), "{:?}", shown[0]);
+    assert!(close(shown[2], [0, 0, 255]) && close(shown[4], [0, 0, 0]));
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn an_hd_twin_keeps_an_opaque_line_solid_when_shrunk() {
+    let renderer = Renderer::new();
+    // A menu frame's 1-pixel white line between clear pixels; its twin
+    // (10x2) drawn 8 pixels wide, as a 1280-wide window shows an 800-wide
+    // menu's twin. The filter spreads the line over two screen pixels;
+    // each draws white or nothing, never a dimmed line.
+    let page = [CLEAR, CLEAR, WHITE, CLEAR, CLEAR];
+    let twin: Vec<[u8; 4]> = (0..2)
+        .flat_map(|_| page.iter().flat_map(|&p| [p; 2]))
+        .collect();
+    let shown = renderer.draw_with_twin(
+        &page,
+        [5, 1],
+        Some(&twin),
+        quad([8.0, 1.0], [0.0, 0.0], [1.0, 1.0]),
+        [8, 1],
+        false,
+    );
+    assert!(shown.iter().any(|p| close(*p, [255; 3])), "{shown:?}");
+    assert!(
+        shown
+            .iter()
+            .all(|p| close(*p, [255; 3]) || close(*p, [0; 3])),
+        "{shown:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn an_hd_twin_leaves_no_gap_beside_opaque_detail_on_a_translucent_picture() {
+    let renderer = Renderer::new();
+    // A client picture's quarter-cover blue with a white line, its twin
+    // (10x2) drawn at its own size 0.8 texels to the right. Screen pixel 5
+    // reads twin texel 5 (the line) at 0.2 and texel 6 (blue) at 0.8: alpha
+    // 0.2 + 0.8 x 0.25 = 0.4. Under half the line's alpha, but no texel near
+    // is clear: it draws at 0.4, half blue and half white over black.
+    let blue = [0, 0, 255, 64];
+    let page = [blue, blue, WHITE, blue, blue];
+    let premultiplied = |[r, g, b, a]: [u8; 4]| {
+        let times = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+        [times(r), times(g), times(b), a]
+    };
+    let twin: Vec<[u8; 4]> = (0..2)
+        .flat_map(|_| page.iter().flat_map(|&p| [premultiplied(p); 2]))
+        .collect();
+    let shown = renderer.draw_with_twin(
+        &page,
+        [5, 1],
+        Some(&twin),
+        quad([10.0, 2.0], [0.08, 0.0], [1.0, 1.0]),
+        [10, 2],
+        false,
+    );
+    // Encoded colour (0.5, 0.5, 1.0) at 0.4 over black: light 0.214 x 0.4 =
+    // 0.086 on red and green, stored as 82; blue 0.4, stored as 170.
+    assert!(close(shown[5], [82, 82, 170]), "{:?}", shown[5]);
 }

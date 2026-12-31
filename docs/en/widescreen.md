@@ -5,7 +5,8 @@ windows wider than 4:3. Tick it in **Options → Experimental**; it is
 `[VERA] WideMainMenu=` in `VERA.INI`. They fit without any pictures: a page
 then shows its original art, a blurred copy of it, or both. A mod can bring its
 own pictures for them, and for the in-game menus and the Skirmish, LAN and
-online loading screens. They only change what one player sees.
+online loading screens. Wide pages have no lower strip: their picture runs to
+the window's foot. They only change what one player sees.
 
 On the wide Skirmish page, **Switch Layout** moves the map preview between a
 large one under the player rows and a small one in the right panel.
@@ -60,10 +61,20 @@ These use only their own picture, or keep their original art:
 | `MenuBackground-ScoreAllied.png`, `-ScoreSoviet.png`, `-ScoreYuri.png` | The Skirmish, LAN and online score |
 | `MenuBackground-CampaignScoreAllied.png`, `-CampaignScoreSoviet.png`, `-CampaignScoreYuri.png` | The campaign and Cooperative scores |
 | `MenuBackground-InGameAllied.png`, `-InGameSoviet.png`, `-InGameYuri.png` | The menus opened during a match |
+| `MenuBackground-Title.png` | The main menu and the other pages that show the menu movie, in its place |
 | `loading__<art>.png` | The loading screen that draws `<art>.shp`: `loading__ls800ustates.png` for `ls800ustates.shp` |
 
 The campaign scores and loading screens draw their art, map and text on top of
 the picture, so keep the original art at full height in its middle.
+
+The startup screen is the exception: its picture, `loading__glslmd.png` (or
+`loading__glsl.png` for the RA2 art), replaces the art and its copyright lines,
+so paint the whole screen. Only "Loading..." is drawn over it.
+
+`MenuBackground-Title.png` likewise takes the whole window: on the pages that
+show the menu movie it stands in for the movie and its monitor, and those pages
+then draw no status line or version line, only the right panel.
+Paint the logo into it, left of the panel's place.
 
 A match reads its menus' picture as it starts. If you tick **Widescreen Menus**
 during a match, the picture shows from the next one.
@@ -71,8 +82,11 @@ during a match, the picture shows from the next one.
 RA2 mode has its own names where its art differs. Campaign uses
 `MenuBackground-Campaign_ra2.png`. The Soviet score looks for
 `MenuBackground-ScoreSoviet_ra2.png` first, then `MenuBackground-ScoreSoviet.png`.
+The title looks for `MenuBackground-Title_ra2.png` first, then
+`MenuBackground-Title.png`, so each edition can show its own logo.
 A loading screen uses only `loading__<art>_ra2.png`, because RA2's art has a
-flag where Yuri's Revenge draws the map.
+flag where Yuri's Revenge draws the map. The startup screen's art is the same
+in both, so it keeps its one name.
 
 ## Playing with others
 

@@ -1,13 +1,13 @@
-//! VERA's HD art terrain: 2x upscaled theater tiles, overlays, smudges and
+//! VERA's HD art terrain: 4x upscaled theater tiles, overlays, smudges and
 //! terrain objects, sampled by the tile and overlay blitters while the camera
 //! is at zoom 1 or in (`hd_art::HD_MIN_ZOOM`).
 //!
 //! VERA-only presentation extension, part of HD art (`[VERA] HdArt=`,
 //! `render::hd_switch`, off by default), experimental
 //! (`docs/en/zoom-one-pass.md`, phase 2). The tile atlas and the overlay atlas
-//! each keep an [`RgbaTwin`]: a copy of their page at twice the resolution in
-//! the same layout, each picture the pack's where it has one and the 1x one
-//! doubled where not, with the 1x picture's coverage. While the camera is at
+//! each keep an [`RgbaTwin`]: a copy of their page at four times the resolution
+//! in the same layout, each picture the pack's where it has one and the 1x one
+//! scaled up where not; a tile keeps the 1x picture's coverage. While the camera is at
 //! 100% or zoomed in with HD art on (`render::hd_art::bind_hd_twins`), the
 //! atlas binds the twin in place of its page, and the same draws read it
 //! (`zdepth_shader.wgsl`, `sprite_source.wgsl`); light, Z and palette
@@ -16,14 +16,15 @@
 //!
 //! The pictures live in the art pack's `terrain` folder
 //! (`hd_art/pack/terrain` beside the executable, or `VERA20K_HD_ART_PACK`):
-//! `<hash>.png` per tile, exactly 2x the tile's rectangle, RGB in the
+//! `<hash>.png` per tile, exactly 4x (or 2x) the tile's rectangle, RGB in the
 //! theater palette. The hash ([`tile_hash`]) is the FNV-1a of the tile's size
 //! and the RGBA the engine colours it with (`TmpFile::tile_to_rgba`), so a
 //! tile finds its picture whatever map, set or variant uses it.
-//! A picture in the pack's `objects` folder goes before the one in `terrain`.
-//! On the overlay and bridge atlases it cuts itself out by its own alpha
+//! A picture in the pack's `objects` folder goes before the one in `terrain`,
+//! and with such a folder the twins also draw zoomed out. On the overlay and
+//! bridge atlases a picture of either cuts itself out by its own alpha
 //! (`source_cover` in `sprite_source.wgsl`), so its outline need not be the
-//! 1x picture's; and with such a folder the twins also draw zoomed out.
+//! 1x picture's.
 //! `VERA20K_HD_DUMP_TERRAIN=<folder>` writes `<hash>.rgba` (u16 width,
 //! u16 height, RGBA) for every tile of the loaded theater the pack lacks, for
 //! an offline upscaler.
@@ -31,31 +32,65 @@
 use std::path::PathBuf;
 
 use super::atlas_mips::SrgbTables;
-use super::hd_art::{TwinSwap, compose_rgba_twin};
+use super::hd_art::{TwinShape, TwinSwap, compose_rgba_twin, create_twin_texture, half_level};
 use super::hd_loader::HdLoader;
 use crate::util::time::{Duration, Instant};
 
 /// Pictures asked of the pack readers (`render::hd_loader`) and not yet
 /// back: the whole map's ground arrives over a few frames instead of
-/// stalling one. A phone holds fewer read pictures at once.
-#[cfg(not(any(target_os = "android", target_os = "horizon")))]
+/// stalling one. A phone or tablet holds fewer read pictures at once.
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "horizon",
+    target_env = "ohos"
+)))]
 const MAX_IN_FLIGHT: usize = 512;
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "horizon",
+    target_env = "ohos"
+))]
 const MAX_IN_FLIGHT: usize = 64;
 
 /// RGBA bytes of finished pictures put on the twin in one frame, so a burst
 /// of arrivals spreads over a few frames.
 const UPLOAD_BYTES_PER_FRAME: usize = 16 << 20;
 
+/// The pack's art per 1x pixel each way: this many times a picture, or half
+/// that (the 2x packs).
+pub(crate) const SCALE: u32 = 4;
+
+/// Texels of a twin per 1x pixel each way. A phone or tablet screen spans
+/// two or three of its pixels per game pixel, so 4x art there is only ever
+/// drawn from its 2x level: its twins hold 2x, a quarter of the memory, and
+/// 4x art goes on them halved. Art at or below the twin's scale is read
+/// nearest. A page too big for a twin of this scale takes a 2x one.
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "horizon",
+    target_env = "ohos"
+)))]
+pub(crate) const TWIN_SCALE: u32 = SCALE;
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "horizon",
+    target_env = "ohos"
+))]
+pub(crate) const TWIN_SCALE: u32 = SCALE / 2;
+
 /// Render-thread time a twin spends putting finished pictures up in one
 /// frame: past it the rest wait for the next frame, so the arrivals never
 /// stretch a frame (the readers already composed them, `twin_chain`).
 const UPLOAD_TIME_PER_FRAME: Duration = Duration::from_millis(3);
 
-/// Levels a twin has at most, 2x, 1x and down to an eighth: as far out as
+/// Levels a twin has at most from its 1x one down, to an eighth: as far out as
 /// [`FAR_MIN_ZOOM`] reads. Fewer on a page that has fewer itself, as its
 /// pictures stand closer.
-const MAX_LEVELS: u32 = 5;
+const MAX_PAGE_LEVELS: u32 = 4;
 
 /// The camera zoom down to which a page with pictures of the pack's `objects`
 /// folder draws its twin, as far as the pack's ground shows
@@ -90,33 +125,60 @@ fn average_light(four: [[u8; 4]; 4], srgb: &SrgbTables) -> [u8; 4] {
     [colour(0), colour(1), colour(2), alpha as u8]
 }
 
-/// A picture's twin texels, premultiplied, level after level: `art` (2x), by
-/// its own alpha when `own`, else by the 1x picture's (`compose_rgba_twin`).
-/// Each level averages the one before, a missing row or column as clear: the
-/// 1x one plainly, the smaller ones as light ([`average_light`]).
+/// The art sizes the pack may hold for a picture of `size`, by scale.
+pub(crate) fn art_sizes(size: [u32; 2]) -> [[u32; 2]; 2] {
+    [size.map(|v| v * SCALE), size.map(|v| v * SCALE / 2)]
+}
+
+/// The scale of `art`, one of [`art_sizes`] of a picture of `size`.
+pub(crate) fn art_scale(size: [u32; 2], art: &[u8]) -> u32 {
+    if art.len() == (size[0] * size[1] * SCALE * SCALE * 4) as usize {
+        SCALE
+    } else {
+        SCALE / 2
+    }
+}
+
+/// A picture's twin texels (level 0, `twin_scale` times `size`): its 1x
+/// `native` pixels with `art`, the pack's picture of it, where it has one
+/// (4x art halved down to the twin's scale), shaped by `shape`.
+fn twin_texels(
+    native: &[u8],
+    size: [u32; 2],
+    art: Option<&[u8]>,
+    shape: TwinShape,
+    debug: [u8; 3],
+    twin_scale: u32,
+) -> Vec<u8> {
+    let art = art.map(|art| (art, art_scale(size, art)));
+    let mut scale = art.map_or(twin_scale, |(_, art_scale)| art_scale.max(twin_scale));
+    let mut texels = compose_rgba_twin(native, size, scale, art, shape, debug);
+    while scale > twin_scale {
+        texels = half_level(&texels, size.map(|v| v * scale));
+        scale /= 2;
+    }
+    texels
+}
+
+/// A picture's twin texels, premultiplied, level after level: `scale` times
+/// `size` with `art` (4x or 2x), by its own alpha when `own`, else by the 1x
+/// picture's ([`twin_texels`]). Each level averages the one before, a missing
+/// row or column as clear: down to the 1x one plainly, the smaller ones as
+/// light ([`average_light`]).
+#[allow(clippy::too_many_arguments)]
 fn twin_chain(
     native: &[u8],
     size: [u32; 2],
     art: Option<&[u8]>,
     own: bool,
     debug: [u8; 3],
+    scale: u32,
     levels: u32,
     srgb: &SrgbTables,
 ) -> Vec<u8> {
-    let full = size.map(|side| side * 2);
-    let mut chain = match art.filter(|art| own && art.len() == (full[0] * full[1] * 4) as usize) {
-        Some(art) => art
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b, alpha]| {
-                let lit = |c: u8| ((u32::from(c) * u32::from(alpha) + 127) / 255) as u8;
-                let [r, g, b] = super::hd_art::debug_tint([r, g, b], debug).map(lit);
-                [r, g, b, alpha]
-            })
-            .collect(),
-        None => compose_rgba_twin(native, size, art, debug),
-    };
+    let full = size.map(|side| side * scale);
+    let shape = if own { TwinShape::Art } else { TwinShape::Native };
+    let mut chain = twin_texels(native, size, art, shape, debug, scale);
     let mut start = 0;
     for level in 1..levels {
         let [from_w, from_h] = level_size(full, level - 1).map(|side| side as usize);
@@ -133,7 +195,7 @@ fn twin_chain(
                         [0; 4]
                     }
                 });
-                chain.extend(if level == 1 {
+                chain.extend(if level <= scale.ilog2() {
                     [0, 1, 2, 3].map(|channel| {
                         let sum: u32 = four.iter().map(|texel| u32::from(texel[channel])).sum();
                         ((sum + 2) / 4) as u8
@@ -180,7 +242,7 @@ fn has_pictures() -> bool {
         .any(|name| super::hd_art::pack_subdir(name).is_some_and(|dir| dir.is_dir()))
 }
 
-/// Whether a 2x terrain/overlay HD twin (`RgbaTwin`) can be created and bound
+/// Whether a terrain/overlay HD twin (`RgbaTwin`) can be created and bound
 /// on `device`: requires an installed HD pack with pictures for one and a
 /// non-WebGL2 device (`hd_art::twins_on` is always false on WebGL2 fallback).
 pub fn twin_available(device: &wgpu::Device) -> bool {
@@ -202,11 +264,27 @@ pub fn dump_tiles<'a>(images: impl IntoIterator<Item = &'a crate::map::theater::
 /// `<hash>.<extension>` into the `VERA20K_HD_DUMP_TERRAIN` folder: `rgba` for
 /// tiles, which the upscaler pads with copies of themselves, `srgba` for
 /// overlay and terrain object sprites, padded with their edge colours.
-pub fn dump_rgba<'a>(pictures: impl IntoIterator<Item = (u32, u32, &'a [u8])>, extension: &str) {
-    let Some(dump) = std::env::var_os("VERA20K_HD_DUMP_TERRAIN").map(PathBuf::from) else {
+pub fn dump_rgba<'a>(
+    pictures: impl IntoIterator<Item = (u32, u32, &'a [u8])>,
+    extension: &str,
+) {
+    let pack = ["terrain", "objects"].map(super::hd_art::pack_subdir);
+    let pack = pack.into_iter().flatten();
+    dump_rgba_to("VERA20K_HD_DUMP_TERRAIN", pack, pictures, extension);
+}
+
+/// [`dump_rgba`] into the folder environment variable `variable` names, of
+/// the pictures the pack folders `pack` lack.
+pub(crate) fn dump_rgba_to<'a>(
+    variable: &str,
+    pack: impl IntoIterator<Item = PathBuf>,
+    pictures: impl IntoIterator<Item = (u32, u32, &'a [u8])>,
+    extension: &str,
+) {
+    let Some(dump) = std::env::var(variable).ok().map(PathBuf::from) else {
         return;
     };
-    let pack = ["terrain", "objects"].map(super::hd_art::pack_subdir);
+    let pack: Vec<PathBuf> = pack.into_iter().collect();
     let _ = std::fs::create_dir_all(&dump);
     let mut written = 0;
     for (width, height, rgba) in pictures {
@@ -217,7 +295,7 @@ pub fn dump_rgba<'a>(pictures: impl IntoIterator<Item = (u32, u32, &'a [u8])>, e
         let in_folder = |folder: &PathBuf| {
             super::hd_loader::resolve(&folder.join(format!("{name}.png"))).is_some()
         };
-        if pack.iter().flatten().any(in_folder) {
+        if pack.iter().any(in_folder) {
             continue;
         }
         let path = dump.join(format!("{name}.{extension}"));
@@ -233,7 +311,7 @@ pub fn dump_rgba<'a>(pictures: impl IntoIterator<Item = (u32, u32, &'a [u8])>, e
         }
     }
     log::info!(
-        "HD art terrain dump: {written} new .{extension} in {}",
+        "HD art dump ({variable}): {written} new .{extension} in {}",
         dump.display()
     );
 }
@@ -347,18 +425,23 @@ fn manifest_lines<'a>(
 /// HD twin, the tile atlas's or the overlay atlas's. Made empty the first
 /// frame it is asked for; the pack readers (`render::hd_loader`, at most
 /// [`MAX_IN_FLIGHT`] at a time) then read every picture's art and compose
-/// its texels, which go up when they are back ([`UPLOAD_BYTES_PER_FRAME`]
-/// and [`UPLOAD_TIME_PER_FRAME`] a frame); a picture the pack lacks takes
-/// its 1x pixels doubled (nearest). The page draws 1x until every picture
-/// is on the twin, then swaps to it, so no frame puts the whole page up.
-/// A twin the device cannot hold is left out, and the page stays 1x.
+/// its texels and their levels ([`twin_chain`]), which go up when they are
+/// back ([`UPLOAD_BYTES_PER_FRAME`] and [`UPLOAD_TIME_PER_FRAME`] a frame); a
+/// picture the pack lacks takes its 1x pixels scaled up (nearest). The page
+/// draws 1x until every picture is on the twin, then swaps to it, so no
+/// frame puts the whole page up. A twin the device cannot hold is left out,
+/// and the page stays 1x.
 pub struct RgbaTwin {
     dir: PathBuf,
     /// The pack's `objects` folder and the pictures in it.
     objects: (PathBuf, std::collections::HashSet<u64>),
-    /// Whether a picture of that folder cuts itself out by its own alpha.
+    /// Whether the pictures cut themselves out by their own alpha.
     own_cover: bool,
-    levels: u32,
+    /// Texels per 1x pixel each way ([`TWIN_SCALE`], or 2 when that is past
+    /// the device's textures).
+    scale: u32,
+    /// Levels from the 1x one down.
+    page_levels: u32,
     srgb: std::sync::Arc<SrgbTables>,
     /// The 1x page's encoded RGBA, until every picture's art is back.
     rgba: Vec<u8>,
@@ -386,9 +469,10 @@ pub struct RgbaTwin {
 
 impl RgbaTwin {
     /// The twin of page `rgba` (`size`, encoded RGBA) holding `pictures`;
-    /// None when the pack has none for it. `own_cover`: pictures of the pack's
-    /// `objects` folder bring their own outline. `mip_levels`: how many levels
-    /// the page's own places are aligned for (`atlas_mips`).
+    /// None when the pack has art for none of them: the page then draws 1x,
+    /// and no twin many times its size waits for art that is not there.
+    /// `own_cover`: the pack's pictures bring their own outline. `mip_levels`:
+    /// how many levels the page's own places are aligned for (`atlas_mips`).
     pub fn new(
         label: &'static str,
         rgba: Vec<u8>,
@@ -404,14 +488,15 @@ impl RgbaTwin {
         let dir = pack_dir()?;
         let objects_dir = super::hd_art::pack_subdir("objects")?;
         let objects = object_names(&objects_dir);
-        // The page's levels and the 2x one before them; zoomed out, only a
-        // page with `objects` pictures draws its twin (`draws`).
-        let deepest = if own_cover && !objects.is_empty() { MAX_LEVELS } else { 2 };
-        (rgba.len() == (size[0] * size[1] * 4) as usize).then_some(Self {
+        // The page's own levels; zoomed out, only a page with `objects`
+        // pictures draws its twin (`draws`).
+        let deepest = if own_cover && !objects.is_empty() { MAX_PAGE_LEVELS } else { 1 };
+        let twin = (rgba.len() == (size[0] * size[1] * 4) as usize).then_some(Self {
             dir,
             objects: (objects_dir, objects),
             own_cover,
-            levels: (mip_levels + 1).min(deepest),
+            scale: TWIN_SCALE,
+            page_levels: mip_levels.min(deepest),
             srgb: std::sync::Arc::new(SrgbTables::new()),
             rgba,
             size,
@@ -426,7 +511,13 @@ impl RgbaTwin {
             left_out: false,
             complete: false,
             swap: TwinSwap::default(),
-        })
+        })?;
+        let any_art = (0..twin.pictures.len())
+            .any(|index| super::hd_loader::resolve(&twin.art_path(index).0).is_some());
+        if !any_art {
+            log::info!("HD art: no art for the {} pictures, which stay 1x", twin.label);
+        }
+        any_art.then_some(twin)
     }
 
     /// The picture at `origin`, `size`, of the 1x page.
@@ -439,21 +530,16 @@ impl RgbaTwin {
         rgba
     }
 
-    /// Where picture `index`'s art is in the pack, its size there, the
-    /// picture's own 1x RGBA, and whether the art cuts itself out.
-    fn art_path(&self, index: usize) -> (PathBuf, [u32; 2], Vec<u8>, bool) {
+    /// Picture `index`'s art's name in the pack, its sizes there, and the
+    /// picture's own 1x RGBA. The readers find its file (PNG or WebP twin,
+    /// `hd_loader::resolve`).
+    fn art_path(&self, index: usize) -> (PathBuf, [[u32; 2]; 2], Vec<u8>) {
         let (origin, size) = self.pictures[index];
         let native = self.picture(origin, size);
         let hash = tile_hash(size[0], size[1], &native);
         let (objects, names) = &self.objects;
-        let object = names.contains(&hash);
-        let dir = if object { objects } else { &self.dir };
-        (
-            dir.join(format!("{hash:016x}.png")),
-            size.map(|v| v * 2),
-            native,
-            object && self.own_cover,
-        )
+        let dir = if names.contains(&hash) { objects } else { &self.dir };
+        (dir.join(format!("{hash:016x}.png")), art_sizes(size), native)
     }
 
     /// Put `chain`, picture `index`'s texels (`twin_chain`), on the twin.
@@ -462,14 +548,14 @@ impl RgbaTwin {
             return;
         };
         let mut start = 0;
-        for level in 0..self.levels {
+        for level in 0..self.levels() {
             // Shadow stencils stand closer than the deeper levels' texels
             // (`atlas_mips::AtlasLayoutOptions::needs_mips`): they read the
-            // first two only (`cover_texel` in `sprite_source.wgsl`).
-            if origin.iter().any(|at| (at * 2) % (1 << level) != 0) {
+            // ones down to 1x only (`cover_texel` in `sprite_source.wgsl`).
+            if origin.iter().any(|at| (at * self.scale) % (1 << level) != 0) {
                 return;
             }
-            let [width, height] = level_size(size.map(|side| side * 2), level);
+            let [width, height] = level_size(size.map(|side| side * self.scale), level);
             let end = start + (width * height * 4) as usize;
             let Some(texels) = chain.get(start..end).filter(|texels| !texels.is_empty()) else {
                 return;
@@ -479,8 +565,8 @@ impl RgbaTwin {
                     texture,
                     mip_level: level,
                     origin: wgpu::Origin3d {
-                        x: (origin[0] * 2) >> level,
-                        y: (origin[1] * 2) >> level,
+                        x: (origin[0] * self.scale) >> level,
+                        y: (origin[1] * self.scale) >> level,
                         z: 0,
                     },
                     aspect: wgpu::TextureAspect::All,
@@ -501,10 +587,24 @@ impl RgbaTwin {
         }
     }
 
-    /// Whether the twin has pictures that cut themselves out by their own
-    /// alpha (`source_cover` in `sprite_source.wgsl`).
+    /// Whether the twin's pictures cut themselves out by their own alpha
+    /// (`source_cover` in `sprite_source.wgsl`).
     pub fn own_cover(&self) -> bool {
+        self.own_cover
+    }
+
+    /// Whether its shadows do too: only the pack's `objects` folder has
+    /// pictures of them. Without it they keep the page's stencils, drawn
+    /// smooth zoomed in (`shadow_covers` in `sprite_source.wgsl`).
+    pub fn own_shadows(&self) -> bool {
         self.own_cover && !self.objects.1.is_empty()
+    }
+
+    /// Levels of the twin: its own scale down to 1x, then the page's.
+    fn levels(&self) -> u32 {
+        // No level's size may pass the page's own: a small page has fewer.
+        let side = self.size[0].min(self.size[1]) * self.scale;
+        (self.scale.ilog2() + self.page_levels).min(side.max(1).ilog2() + 1)
     }
 
     /// Whether the page draws its twin: `on` from 100% in, `far` further out
@@ -532,8 +632,11 @@ impl RgbaTwin {
         make: impl FnOnce(&wgpu::TextureView) -> wgpu::BindGroup,
     ) -> bool {
         if on && !self.left_out && self.texture.is_none() {
-            let size = self.size.map(|side| side * 2);
             let max = device.limits().max_texture_dimension_2d;
+            while self.scale > 2 && self.size.iter().any(|side| side * self.scale > max) {
+                self.scale /= 2;
+            }
+            let size = self.size.map(|side| side * self.scale);
             if size[0] > max || size[1] > max {
                 log::warn!(
                     "HD art: the {} twin ({}x{}) is past this GPU's {max} px; it stays 1x",
@@ -544,24 +647,7 @@ impl RgbaTwin {
                 self.left_out = true;
                 self.rgba = Vec::new();
             } else {
-                // No level's size may pass the page's own: a small page
-                // has fewer.
-                self.levels = self.levels.min(size[0].min(size[1]).ilog2() + 1);
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    texture_binding_view_dimension: None,
-                    label: Some(self.label),
-                    size: wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: self.levels,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
+                let texture = create_twin_texture(device, self.label, size, self.levels());
                 self.binding = Some(make(&texture.create_view(&Default::default())));
                 self.texture = Some(texture);
                 log::info!(
@@ -588,8 +674,10 @@ impl RgbaTwin {
                         let index = loaded.key as usize;
                         let (origin, size) = self.pictures[index];
                         let native = self.picture(origin, size);
-                        let (debug, levels, srgb) = (self.debug, self.levels, &self.srgb);
-                        let chain = twin_chain(&native, size, None, false, debug, levels, srgb);
+                        let (debug, scale, levels) = (self.debug, self.scale, self.levels());
+                        let srgb = &self.srgb;
+                        let chain =
+                            twin_chain(&native, size, None, false, debug, scale, levels, srgb);
                         self.put_chain(queue, texture, index, &chain);
                     }
                 }
@@ -598,12 +686,18 @@ impl RgbaTwin {
             if on && self.asked < self.pictures.len() {
                 if super::hd_art::read_at_once() {
                     for index in self.asked..self.pictures.len() {
-                        let (path, size, native, own) = self.art_path(index);
-                        let art = super::hd_loader::read_picture(&path, size);
-                        let size = self.pictures[index].1;
-                        let (debug, levels, srgb) = (self.debug, self.levels, &self.srgb);
-                        let art = art.as_deref();
-                        let chain = twin_chain(&native, size, art, own, debug, levels, srgb);
+                        let (path, sizes, native) = self.art_path(index);
+                        let art = super::hd_loader::read_picture(&path, &sizes);
+                        let chain = twin_chain(
+                            &native,
+                            self.pictures[index].1,
+                            art.as_deref(),
+                            self.own_cover,
+                            self.debug,
+                            self.scale,
+                            self.levels(),
+                            &self.srgb,
+                        );
                         self.put_chain(queue, texture, index, &chain);
                         self.generation += 1;
                     }
@@ -616,19 +710,22 @@ impl RgbaTwin {
                             .is_none_or(|loader| loader.in_flight() < MAX_IN_FLIGHT)
                     {
                         let index = self.asked;
-                        let (path, size, native, own) = self.art_path(index);
-                        let (native_size, debug, levels) =
-                            (self.pictures[index].1, self.debug, self.levels);
+                        let (path, sizes, native) = self.art_path(index);
+                        let (native_size, own, debug) =
+                            (self.pictures[index].1, self.own_cover, self.debug);
+                        let (scale, levels) = (self.scale, self.levels());
                         let srgb = std::sync::Arc::clone(&self.srgb);
                         self.loader
                             .get_or_insert_with(|| HdLoader::new("HD terrain reader"))
                             .request_prepared(
                                 index as u64,
                                 path,
-                                size,
+                                &sizes,
                                 Box::new(move |art| {
                                     let art = Some(art.as_slice());
-                                    twin_chain(&native, native_size, art, own, debug, levels, &srgb)
+                                    twin_chain(
+                                        &native, native_size, art, own, debug, scale, levels, &srgb,
+                                    )
                                 }),
                             );
                         self.asked += 1;
@@ -696,7 +793,7 @@ mod tests {
         let mut art = [[200, 100, 50, 255]; 12].concat();
         art[3] = 0;
         let srgb = SrgbTables::new();
-        let chain = twin_chain(&native, [3, 1], Some(&art), true, [255, 0, 255], 3, &srgb);
+        let chain = twin_chain(&native, [3, 1], Some(&art), true, [255, 0, 255], 2, 3, &srgb);
         assert_eq!(chain.len(), (6 * 2 + 3 + 2) * 4);
         assert_eq!(chain[3], 0);
         assert_eq!(chain[7], 255);
@@ -704,7 +801,7 @@ mod tests {
         assert_eq!(chain[13 * 4 + 3], 255);
         // The last texel of the last level covers one of four texels.
         assert_eq!(chain[16 * 4 + 3], 64);
-        let cut = twin_chain(&native, [3, 1], Some(&art), false, [255, 0, 255], 1, &srgb);
+        let cut = twin_chain(&native, [3, 1], Some(&art), false, [255, 0, 255], 2, 1, &srgb);
         assert!(cut.iter().all(|&byte| byte == 0));
     }
 
@@ -720,7 +817,7 @@ mod tests {
                 [r, g, b, alpha]
             })
             .collect();
-        let chain = twin_chain(&[0; 4 * 2 * 4], [4, 2], Some(&art), true, [0; 3], 3, &srgb);
+        let chain = twin_chain(&[0; 4 * 2 * 4], [4, 2], Some(&art), true, [0; 3], 2, 3, &srgb);
         let [one, two] = [8 * 4 * 4, (8 * 4 + 4 * 2) * 4];
         assert_eq!(chain[one..one + 8], [0, 0, 0, 255, 255, 255, 255, 255]);
         // Half the light is 188 encoded; half covered, premultiplied, 94.
@@ -790,15 +887,16 @@ mod tests {
             });
         for (own, tree) in [(false, false), (true, false), (false, true), (true, true)] {
             let srgb = SrgbTables::new();
-            let twin = twin_chain(&native, [SIDE; 2], Some(&art), own, [0; 3], 1, &srgb);
+            let twin = twin_chain(&native, [SIDE; 2], Some(&art), own, [0; 3], 2, 1, &srgb);
             let picture = plane(2 * SIDE, wgpu::TextureFormat::Rgba8Unorm, &twin);
             let page = BatchTexture {
-                bind_group: batch.create_twin_binding(&gpu.device, &picture, &indices, own),
+                bind_group: batch.create_twin_binding(&gpu.device, &picture, &indices, own, own),
                 view: picture.clone(),
                 source_indices: indices.clone(),
                 width: SIDE,
                 height: SIDE,
                 own_cover: own,
+                hd: None,
             };
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             let white = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
@@ -861,19 +959,58 @@ mod tests {
         }
     }
 
-    /// A tile without art doubles into its twin with its own coverage; with
+    /// A tile without art scales into its twin with its own coverage; with
     /// art, the art's colour shows where the tile covers, and nowhere else.
     #[test]
     fn twin_pictures_keep_the_1x_coverage() {
         let native = [10, 20, 30, 255, 0, 0, 0, 0];
-        let doubled = compose_rgba_twin(&native, [2, 1], None, [255, 0, 255]);
+        let doubled = compose_rgba_twin(&native, [2, 1], 2, None, TwinShape::Native, [255, 0, 255]);
         assert_eq!(&doubled[..4], &[10, 20, 30, 255]);
         assert_eq!(&doubled[2 * 4..3 * 4], &[0; 4]);
         let art = [[90, 80, 70, 255]; 8].concat();
-        let with_art = compose_rgba_twin(&native, [2, 1], Some(&art), [255, 0, 255]);
+        let with_art = compose_rgba_twin(&native, [2, 1], 2, Some((&art, 2)), TwinShape::Native, [255, 0, 255]);
         if !crate::render::hd_switch::env_override().is_some_and(|(_, debug)| debug) {
             assert_eq!(&with_art[4..8], &[90, 80, 70, 255]);
         }
         assert_eq!(&with_art[3 * 4..4 * 4], &[0; 4]);
+    }
+
+    /// 2x art on a 4x twin covers each of its texels with 2x2 twin texels:
+    /// the art's left column fills the twin's first two columns of the tile.
+    #[test]
+    fn half_scale_art_fills_a_4x_twin_nearest() {
+        let native = [10, 20, 30, 255];
+        let mut art = [[90, 80, 70, 255]; 4].concat();
+        art[4..8].copy_from_slice(&[1, 2, 3, 255]);
+        let twin = compose_rgba_twin(&native, [1, 1], 4, Some((&art, 2)), TwinShape::Native, [255, 0, 255]);
+        if !crate::render::hd_switch::env_override().is_some_and(|(_, debug)| debug) {
+            let row: Vec<_> = twin[..16].chunks(4).map(|t| t[0]).collect();
+            assert_eq!(row, [90, 90, 1, 1]);
+        }
+        assert_eq!(art_sizes([3, 2]), [[12, 8], [6, 4]]);
+    }
+
+    /// An overlay's twin takes its outline from the art: a texel the 1x
+    /// picture leaves empty shows the art's covered texel, a texel the 1x
+    /// picture covers but the art leaves empty stays empty, and a half
+    /// covered texel keeps its alpha, premultiplied.
+    #[test]
+    fn an_art_shaped_twin_takes_the_arts_alpha() {
+        let native = [10, 20, 30, 255, 0, 0, 0, 0];
+        let row = [
+            [0, 0, 0, 0],
+            [200, 100, 50, 128],
+            [90, 80, 70, 255],
+            [0, 0, 0, 0],
+        ]
+        .concat();
+        let art = [row.clone(), row].concat();
+        let twin = compose_rgba_twin(&native, [2, 1], 2, Some((&art, 2)), TwinShape::Art, [255, 0, 255]);
+        let alpha: Vec<_> = twin[..16].chunks(4).map(|t| t[3]).collect();
+        assert_eq!(alpha, [0, 128, 255, 0]);
+        if !crate::render::hd_switch::env_override().is_some_and(|(_, debug)| debug) {
+            assert_eq!(&twin[4..8], &[100, 50, 25, 128]);
+            assert_eq!(&twin[8..12], &[90, 80, 70, 255]);
+        }
     }
 }

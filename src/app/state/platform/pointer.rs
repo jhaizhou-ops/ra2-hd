@@ -41,6 +41,14 @@ pub struct OsPointer {
     /// exactly one unhide (`set_arrow_hidden`).
     #[cfg(target_os = "macos")]
     arrow_hidden: bool,
+    /// The grab last handed to the HarmonyOS window manager (confined or not)
+    /// and whether it took. Each `set_cursor_grab` there is a synchronous call
+    /// into the window manager on the UI thread, so the per-frame re-assert
+    /// issues one only when the wanted grab changes, as Windows does for
+    /// `ClipCursor`; a stall in one of 60 calls a second otherwise trips the
+    /// system's no-response kill.
+    #[cfg(target_env = "ohos")]
+    os_grab: Option<(bool, bool)>,
     /// The browser's lock (`web::pointer_lock`) takes the whole pointer: its
     /// position stops where the lock began, and the game's cursor follows the
     /// mouse's motion instead. The last position the pointer reported,
@@ -66,6 +74,8 @@ impl Default for OsPointer {
             os_cursor_visible: None,
             #[cfg(target_os = "macos")]
             arrow_hidden: false,
+            #[cfg(target_env = "ohos")]
+            os_grab: None,
             #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
             window_position: (0.0, 0.0),
             #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
@@ -356,6 +366,15 @@ impl PlatformState {
             // Other backends expose focus through winit's activation edges; a
             // backgrounded window must leave the pointer free for other apps.
             let wanted = cursor_clip_wanted(self.lock_applies(), self.focus.window_active());
+            #[cfg(target_env = "ohos")]
+            if !verbose {
+                if let Some((applied, ok)) = self.pointer.os_grab {
+                    if applied == wanted {
+                        self.pointer.held = wanted && ok;
+                        return;
+                    }
+                }
+            }
             let mode = if wanted {
                 CursorGrabMode::Confined
             } else {
@@ -368,6 +387,10 @@ impl PlatformState {
                 }
             }
             self.pointer.held = wanted && grabbed.is_ok();
+            #[cfg(target_env = "ohos")]
+            {
+                self.pointer.os_grab = Some((wanted, grabbed.is_ok()));
+            }
         }
     }
 
@@ -418,9 +441,15 @@ impl PlatformState {
             // Best-effort: releasing an already-free grab can error on some
             // compositors (pure Wayland), which we tolerate so the per-frame
             // re-assert path never spams the log.
-            let _ = self
+            let released = self
                 .window
                 .set_cursor_grab(winit::window::CursorGrabMode::None);
+            #[cfg(target_env = "ohos")]
+            {
+                self.pointer.os_grab = Some((false, released.is_ok()));
+            }
+            #[cfg(not(target_env = "ohos"))]
+            let _ = released;
         }
     }
 

@@ -70,7 +70,7 @@ pub(crate) enum ShellExitThen {
     /// Options slides in on another category's column.
     SelectOptionsCategory(Category),
     /// Android Back on an Options category: its main column again.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     ReturnToLauncherMain {
         plan: crate::util::play_profiles::MenuPlan,
         has_mods: bool,
@@ -313,7 +313,7 @@ impl ShellExitThen {
                     category,
                 )
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             Self::ReturnToLauncherMain { plan, has_mods } => {
                 crate::app::shell_main_menu::return_to_launcher_main(
                     &state.platform,

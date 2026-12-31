@@ -33,7 +33,9 @@
 //! dock, the sidebar's ten buttons (the tabs, Repair, Sell, the scroll
 //! pair, Diplomacy, Options, whatever the layout's order of its parts), the
 //! radar, the cameos, the command bar (its commands in order, the thumb
-//! last), and the battlefield's full-frame catch-all last of all.
+//! last), a floating sidebar's column, the battlefield. The gadget list had
+//! the battlefield before the radar; docked, the two never overlap, and a
+//! floating sidebar lies over it, so it comes last here.
 //!
 //! The nodes take their rects from the sidebar view, the frame and the
 //! layout before each pointer edge. A change of places also updates hover
@@ -180,6 +182,10 @@ pub struct ChromeNodes {
     pub scroll_down: NodeId,
     pub scroll_up: NodeId,
     pub(crate) top: [NodeId; 2],
+    /// A floating sidebar's whole column, after its parts and before the
+    /// battlefield: a press on its frame, power bar, credits or an empty
+    /// cameo slot does nothing, as beside a docked one.
+    pub(crate) column: NodeId,
     /// Full-tactical catcher (A3): the play area left of the sidebar panel.
     pub(crate) tactical: NodeId,
     /// Minimap/radar catcher (A3); off while the radar is offline.
@@ -388,8 +394,13 @@ fn build(gui: &mut Gui) -> Result<ChromeNodes, Refused> {
     gui.set(bar, Prop::Name, Value::Text("CommandBar".to_owned()))?;
     let bar_base = gui.create(NodeKind::Panel, Some(bar))?;
     let command_bar = command_bar::build(gui, bar)?;
-    // The full-frame tactical catcher is the fallback: create it after every
-    // chrome node so a floating layout's minimap or bar wins an overlap.
+    // The press goes to the first node under it in this order, and the
+    // battlefield's catcher spans the whole screen when the sidebar floats
+    // over it: it comes last, so the radar, the cameos and the command bar
+    // drawn over the battlefield keep their presses; the floating column
+    // before it swallows what its parts do not take.
+    let column = button(gui, root, 0, 0)?;
+    gui.set(column, Prop::Opaque, Value::Bool(true))?;
     let tactical = catcher(gui, root)?;
     // A module's window finds the room it may move in by this name.
     gui.set(tactical, Prop::Name, Value::Text("Battlefield".to_owned()))?;
@@ -409,6 +420,7 @@ fn build(gui: &mut Gui) -> Result<ChromeNodes, Refused> {
         scroll_down: part(SidebarPart::ScrollDown),
         scroll_up: part(SidebarPart::ScrollUp),
         top,
+        column,
         tactical,
         minimap,
         cameo_group,
@@ -479,6 +491,7 @@ struct Places {
     scroll_down: (Rect, bool),
     scroll_up: (Rect, bool),
     top: [Option<(Rect, bool)>; 2],
+    column: Option<Rect>,
     tactical: Rect,
     minimap: Option<Rect>,
     cameos: Vec<Rect>,
@@ -614,6 +627,7 @@ fn places(
             view.scroll_up_button.disabled,
         ),
         top: [top(0), top(1)],
+        column: floating_column(frame),
         tactical: Rect::new(x as i32, y as i32, w as i32, h as i32),
         minimap,
         cameos: view
@@ -637,6 +651,24 @@ fn places(
             settings,
         ),
     }
+}
+
+/// The column a floating sidebar draws over the battlefield, in frame
+/// pixels; none when it docks, and none for the phone's touch HUD, whose
+/// column shows only the radar.
+fn floating_column(frame: sidebar::SidebarFrame) -> Option<Rect> {
+    if !frame.places().side_floats {
+        return None;
+    }
+    #[cfg(any(
+        native_hud,
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+    ))]
+    if crate::touch_hud::active() && !crate::app::mobile_hud::classic_sidebar() {
+        return None;
+    }
+    let (x, y, w, h) = frame.column();
+    Some(Rect::new(x as i32, y as i32, w as i32, h as i32))
 }
 
 /// The timer dock's arrow: the dock keeps its areas in the pixels of the
@@ -919,6 +951,7 @@ fn write_places(gui: &mut Gui, nodes: &mut ChromeNodes, places: &Places, key: &S
     for (node, top) in nodes.top.iter().zip(places.top) {
         place(gui, *node, top.map(|t| t.0), !top.is_some_and(|t| t.1));
     }
+    place(gui, nodes.column, places.column, true);
     place(gui, nodes.tactical, Some(places.tactical), true);
     place(gui, nodes.minimap, places.minimap, true);
     write_cameos(gui, nodes, &places.cameos);
@@ -1795,6 +1828,34 @@ mod tests {
         assert_eq!(gui.pressed_in(nodes.layer), None);
         place(&mut gui, nodes.timer_dock, None, true);
         assert!(!enabled(&gui, nodes.timer_dock));
+    }
+
+    /// A floating sidebar lies over the battlefield's catcher: its cameos
+    /// and radar still take their presses.
+    #[test]
+    fn a_floating_sidebar_keeps_its_presses_from_the_battlefield() {
+        let (mut gui, mut nodes) = test_layer();
+        place(&mut gui, nodes.tactical, Some(r(0, 0, 1180, 820)), true);
+        place(&mut gui, nodes.column, Some(r(980, 0, 200, 820)), true);
+        place(&mut gui, nodes.minimap, Some(r(1000, 50, 160, 120)), true);
+        write_cameos(&mut gui, &mut nodes, &[r(1000, 260, 60, 48)]);
+        let (press, mut fired) = edge(&mut gui, 1010, 270, GuiButton::Left, true);
+        assert_eq!(press.passthrough, None, "the cameo, not the battlefield");
+        fired.extend(edge(&mut gui, 1010, 270, GuiButton::Left, false).1);
+        assert_eq!(fired, [(ID_CAMEO_BASE, false)]);
+        let (press, _) = edge(&mut gui, 1050, 100, GuiButton::Left, true);
+        assert_eq!(press.passthrough, Some(nodes.minimap));
+        edge(&mut gui, 1050, 100, GuiButton::Left, false);
+        // The column's frame and an empty slot take the press and do nothing,
+        // either button.
+        for button in [GuiButton::Left, GuiButton::Right] {
+            let (press, mut fired) = edge(&mut gui, 1100, 600, button, true);
+            assert_eq!(press.passthrough, None, "not the battlefield under it");
+            fired.extend(edge(&mut gui, 1100, 600, button, false).1);
+            assert!(fired.is_empty());
+        }
+        let (press, _) = edge(&mut gui, 500, 400, GuiButton::Left, true);
+        assert_eq!(press.passthrough, Some(nodes.tactical));
     }
 
     /// The gadget driver added each layout button at the list's head: of

@@ -878,10 +878,13 @@ impl App {
         // current outcome Vox before it raises the victory/defeat exit global.
         // Drive that gate before deciding whether another sim frame is legal.
         let scenario_now_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
+        // Before replay's early return, so a replay fills the screen too.
+        #[cfg(target_os = "ios")]
+        crate::ios::fill_screen();
         if state.match_state.match_diagnostics.is_replay_playback() {
             // Playback never services lobby/relay or routes recorded EXIT and
             // outcomes into live teardown. Keep the final battlefield visible.
-            #[cfg(target_os = "android")]
+            #[cfg(native_hud)]
             {
                 let _mobile_hud = state.process_assets.shared_cell_dummy.detach();
                 loop {
@@ -994,7 +997,7 @@ impl App {
                     );
                 }
             }
-            #[cfg(target_os = "android")]
+            #[cfg(native_hud)]
             if let Some(request) = crate::app::mobile_hud::take_leave_request() {
                 match request {
                     crate::app::mobile_hud::LeaveRequest::Replay => {
@@ -1062,7 +1065,7 @@ impl App {
         );
         Self::poll_spawn_actions(state);
         #[cfg(any(
-            target_os = "android",
+            native_hud,
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         ))]
         {
@@ -1178,7 +1181,7 @@ impl App {
             }
         }
         #[cfg(any(
-            target_os = "android",
+            native_hud,
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         ))]
         if let Some(request) = crate::app::mobile_hud::take_leave_request() {
@@ -2195,18 +2198,22 @@ impl App {
             .gpu
             .set_color_vision_matrix(state.settings.color_vision_matrix());
         // An open Options page follows the system's playback devices.
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(own_audio_output))]
         crate::app::shell_main_menu::follow_audio_outputs(
             &mut state.frontend.main_menu,
             &mut state.match_state.menus,
             crate::app::match_runtime::frame_pacer::wall_clock_ms(),
         );
+        // HD art's interface pictures follow the switch frame by frame.
+        let hd_art_on = crate::app::presentation::sidebar_surface::hd_art_on(&state.settings).0;
+        crate::render::hd_switch::set_interface(hd_art_on);
         // The glyph atlas empties or grows only between frames, while no
         // instance built from it is waiting to draw.
-        state
-            .renderer
-            .bit_font
-            .begin_frame(state.renderer.gpu.device(), &state.renderer.batch_renderer);
+        state.renderer.bit_font.begin_frame(
+            state.renderer.gpu.device(),
+            &state.renderer.batch_renderer,
+            hd_art_on,
+        );
         state.platform.hardware_cursor.set_frames_read_back(
             shell_capture.is_some()
                 || hidden_run.is_some()
@@ -3581,7 +3588,6 @@ impl App {
                             state.frontend.quit_cascade.is_some(),
                             update_check_holds,
                             external_wait,
-                            crate::app::BUILD_STAMP,
                             exit_wave.as_ref(),
                             &mut state.dialogs,
                             &mut state.match_state.input,
@@ -3691,7 +3697,6 @@ impl App {
                             &state.match_state.input,
                             &state.strings,
                             &mut state.startup,
-                            crate::app::BUILD_STAMP,
                             &mut encoder,
                             &view,
                             &crate::i18n::tr("VERA:Loading"),
@@ -3770,7 +3775,6 @@ impl App {
                     &state.match_state.input,
                     &state.strings,
                     &mut state.startup,
-                    crate::app::BUILD_STAMP,
                     &mut encoder,
                     &view,
                     &crate::i18n::tr(if abort {
@@ -4196,7 +4200,6 @@ impl App {
                         &state.match_state.input,
                         &state.strings,
                         &mut state.startup,
-                        crate::app::BUILD_STAMP,
                         &mut encoder,
                         &view,
                         &title,

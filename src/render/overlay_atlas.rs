@@ -486,9 +486,10 @@ impl OverlayAtlas {
             return;
         };
         let (on, own_cover) = (twin.draws(on, far), twin.own_cover());
+        let own_shadows = twin.own_shadows();
         let indices = &self.texture.source_indices;
         let bound = twin.bind(device, queue, &mut self.texture.bind_group, on, |hd| {
-            batch.create_twin_binding(device, hd, indices, own_cover)
+            batch.create_twin_binding(device, hd, indices, own_cover, own_shadows)
         });
         self.texture.own_cover = bound && own_cover;
     }

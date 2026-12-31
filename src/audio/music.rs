@@ -8,11 +8,9 @@ use std::num::NonZero;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
-#[cfg(any(
-    test,
-    feature = "test-support",
-    feature = "video",
-    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+#[cfg(all(
+    not(own_audio_output),
+    any(test, feature = "test-support", feature = "video")
 ))]
 use rodio::{DeviceSinkBuilder, MixerDeviceSink};
 use rodio::{Player, Source};
@@ -63,18 +61,18 @@ const STEREO: NonZero<u16> = NonZero::new(2).unwrap();
     test,
     feature = "test-support",
     feature = "video",
-    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+    own_audio_output
 )))]
 type MusicOutput = crate::audio::tap_output::SharedOutput;
 /// Shares the SFX player's browser output; see [`crate::audio::web_output`].
-#[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-type MusicOutput = crate::audio::web_output::WebAudioSink;
+#[cfg(own_audio_output)]
+type MusicOutput = crate::audio::own_output::OwnSink;
 
 // Control-state regressions use rodio's offline mixer. Opening devices from
 // short-lived Windows test threads can outlive CPAL's cached COM apartment:
 // https://github.com/RustAudio/cpal/issues/1302.
 #[cfg(all(
-    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+    not(own_audio_output),
     any(test, feature = "test-support", feature = "video")
 ))]
 enum MusicOutput {
@@ -83,7 +81,7 @@ enum MusicOutput {
 }
 
 #[cfg(all(
-    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+    not(own_audio_output),
     any(test, feature = "test-support", feature = "video")
 ))]
 impl MusicOutput {
@@ -166,7 +164,7 @@ pub struct MusicPlayer {
     /// rodio mixer device sink — must be kept alive or all audio stops.
     _device: MusicOutput,
     /// Set by the stream's error callback when the device goes away.
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(own_audio_output))]
     health: crate::audio::output_health::OutputHealth,
     /// The track was playing on a device that went away and could not be
     /// carried over: it reads as finished.
@@ -174,7 +172,7 @@ pub struct MusicPlayer {
     current_player: Option<Player>,
     /// Where the playing song's stream hands back what it has not played.
     #[cfg_attr(
-        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+        own_audio_output,
         allow(dead_code, reason = "the browser output never moves")
     )]
     carried: Option<Receiver<PreparedTrack>>,
@@ -199,7 +197,7 @@ pub struct MusicPlayer {
 /// The client opens the shared tapped output, so the dashboard streams the
 /// same mix the player hears (`audio::tap_output`).
 #[cfg(all(
-    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+    not(own_audio_output),
     not(any(test, feature = "test-support", feature = "video"))
 ))]
 fn open_music_sink(
@@ -219,7 +217,7 @@ fn open_music_sink(
 
 /// Tests and a capture (`--features video`) keep rodio's own sink.
 #[cfg(all(
-    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+    not(own_audio_output),
     any(test, feature = "test-support", feature = "video")
 ))]
 fn open_music_sink(
@@ -257,7 +255,7 @@ impl MusicPlayer {
     /// VERA-only: when the device went away, the system default is now
     /// another device or the player picked one, open the device the output
     /// should be on and carry the song over.
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(own_audio_output))]
     fn reopen_lost_output(&mut self, now_ms: u64) -> bool {
         #[cfg(any(test, feature = "test-support", feature = "video"))]
         if matches!(self._device, MusicOutput::Offline(_)) {
@@ -277,7 +275,7 @@ impl MusicPlayer {
         )
     }
 
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(own_audio_output))]
     fn reopen_lost_output_with<E>(
         &mut self,
         now_ms: u64,
@@ -311,13 +309,13 @@ impl MusicPlayer {
     /// service pass (or a retired shared output) so music does not spend a
     /// frame on a dead mixer. Returns `true` when music reopened.
     pub fn follow_shared_output(&mut self, now_ms: u64) -> bool {
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(own_audio_output))]
         {
             if self._device.newer_generation().is_some() {
                 return self.reopen_lost_output(now_ms);
             }
         }
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(own_audio_output)]
         let _ = now_ms;
         false
     }
@@ -342,7 +340,7 @@ impl MusicPlayer {
 
     /// The Options pick (`[VERA] AudioOutput=`, blank for the system
     /// default); the output moves at the next service pass.
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(own_audio_output))]
     pub fn set_output_choice(&mut self, choice: Option<rodio::cpal::DeviceId>) {
         self.health.set_choice(choice);
     }
@@ -352,7 +350,7 @@ impl MusicPlayer {
     /// device had buffered are skipped). A song that does not come back reads
     /// as finished, so Theme plays on with its next one.
     #[cfg_attr(
-        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+        own_audio_output,
         expect(dead_code, reason = "the browser output never moves")
     )]
     fn move_to(&mut self, device: MusicOutput) {
@@ -389,26 +387,26 @@ impl MusicPlayer {
     /// As [`Self::new`], on the device `saved` names (`[VERA] AudioOutput=`,
     /// blank for the system default; the browser build always uses its own).
     pub fn on_output(saved: &str) -> Option<Self> {
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(own_audio_output))]
         let (health, target) = crate::audio::output_health::OutputHealth::for_choice(
             crate::audio::output_health::parse_choice(saved),
         );
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(own_audio_output)]
         let _ = saved;
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(own_audio_output))]
         let (device, health) = open_music_sink(health, target, true)
             .map_err(|error| log::error!("Failed to initialize music audio: {error}"))
             .ok()?;
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        let device = crate::audio::web_output::WebAudioSink::open()
+        #[cfg(own_audio_output)]
+        let device = crate::audio::own_output::OwnSink::open()
             .map_err(|error| log::error!("Failed to initialize music audio: {error:?}"))
             .ok()?;
         #[cfg_attr(
-            all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+            own_audio_output,
             expect(unused_mut, reason = "the browser build sets no output health")
         )]
         let mut player = Self::with_output(device);
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(own_audio_output))]
         {
             player.health = health;
         }
@@ -418,7 +416,7 @@ impl MusicPlayer {
     fn with_output(device: MusicOutput) -> Self {
         Self {
             _device: device,
-            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            #[cfg(not(own_audio_output))]
             health: Default::default(),
             track_cut: false,
             current_player: None,
@@ -432,7 +430,7 @@ impl MusicPlayer {
 
     #[cfg(all(
         any(test, feature = "test-support"),
-        not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))
+        not(own_audio_output)
     ))]
     pub fn offline_for_test() -> (Self, rodio::mixer::MixerSource) {
         let (mixer, source) = rodio::mixer::mixer(STEREO, NonZero::new(22_050).unwrap());
@@ -444,7 +442,7 @@ impl MusicPlayer {
     /// from its beginning on the recorded timeline.
     #[cfg(all(
         feature = "video",
-        not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))
+        not(own_audio_output)
     ))]
     pub fn switch_to_offline(
         &mut self,
@@ -580,7 +578,7 @@ impl MusicPlayer {
     }
 
     pub fn tick_stream_volume(&mut self, now_ms: u64) {
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(own_audio_output))]
         let _ = self.reopen_lost_output(now_ms);
         if self.own.tick(now_ms) {
             self.apply_effective_volume();
@@ -590,11 +588,11 @@ impl MusicPlayer {
     /// Whether this player currently rides the shared tapped output rather
     /// than a standalone fallback sink, offline mixer, or browser output.
     pub fn uses_tapped_output(&self) -> bool {
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(own_audio_output))]
         {
             self._device.uses_tapped_output()
         }
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(own_audio_output)]
         {
             false
         }

@@ -38,7 +38,7 @@ pub struct BridgeAtlas {
     /// construction.
     shadow_extent: ArtExtent,
     /// VERA's HD art of the bridges (`render::hd_terrain::RgbaTwin`), when
-    /// the pack has an `objects` folder; made once a map has shown a bridge,
+    /// the pack has pictures of them; made once a map has shown a bridge,
     /// which most never do.
     hd: Option<crate::render::hd_terrain::RgbaTwin>,
     shown: std::sync::atomic::AtomicBool,
@@ -59,10 +59,11 @@ impl BridgeAtlas {
             return;
         };
         let (on, own_cover) = (twin.draws(on, far), twin.own_cover());
+        let own_shadows = twin.own_shadows();
         let texture = self.texture.for_twin();
         let indices = &texture.source_indices;
         let bound = twin.bind(device, queue, &mut texture.bind_group, on, |hd| {
-            batch.create_twin_binding(device, hd, indices, own_cover)
+            batch.create_twin_binding(device, hd, indices, own_cover, own_shadows)
         });
         texture.own_cover = bound && own_cover;
     }
@@ -188,6 +189,13 @@ pub fn build_bridge_atlas(
     let names: BTreeSet<_> = overlay_names.values().collect();
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     let mut rendered = Vec::new();
+    // Each SHP-drawn overlay's file and palette file, for the HD art dump's
+    // manifest (`hd_terrain::dump_manifest`).
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    let mut sources: HashMap<String, (String, &'static str)> = HashMap::new();
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    let [iso_name, unit_name, _] =
+        crate::map::theater::theater_palette_names(theater_name).unwrap_or(["?"; 3]);
     // The browser build's: bodies cropped to their drawn texels and sprites
     // of the same texels packed once ([`BridgeSprites`]).
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
@@ -218,7 +226,7 @@ pub fn build_bridge_atlas(
             }
             continue;
         }
-        let Some((_, shp)) = load_overlay_shape(
+        let Some((file, shp)) = load_overlay_shape(
             asset_manager,
             overlay_registry,
             name,
@@ -232,6 +240,13 @@ pub fn build_bridge_atlas(
         } else {
             theater_palette
         };
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        sources.insert(
+            name.clone(),
+            (file, if flags.wall { unit_name } else { iso_name }),
+        );
+        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        let _ = file;
         // Each (kind, frame) occurs once. Preserve that order for the pack.
         let mut keys = Vec::new();
         if body_names.contains(name.as_str()) {
@@ -365,7 +380,10 @@ pub fn build_bridge_atlas(
         Some(pack_bridge_sprites(device, queue, batch, rendered))
     }
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-    Some(pack_bridge_sprites(device, queue, batch, &rendered))
+    {
+        dump_sprites(&rendered, &sources, theater_name);
+        Some(pack_bridge_sprites(device, queue, batch, &rendered))
+    }
 }
 
 /// RGBA preview of the stencil. The shared destination-edit renderer consumes
@@ -422,38 +440,46 @@ fn render_bridge_sprite(
     let frame_rgba = shp.frame_to_rgba(frame_idx, palette).ok()?;
     let full_w: u32 = shp.width as u32;
     let full_h: u32 = shp.height as u32;
-    let mut full_rgba: Vec<u8> = vec![0u8; (full_w * full_h * 4) as usize];
-    let mut full_indices = vec![0u8; (full_w * full_h) as usize];
-
+    // The body is its stored frame's rectangle within the canvas, placed
+    // where it lies on the canvas, as the browser build places a picture
+    // body's (`render_bridge_picture`): every canvas texel around it is
+    // index 0 and alpha 0, which the body's blitters discard, and its Z walks
+    // the flat gradient from the screen row itself, so the crop draws the
+    // same pixels and Z. Whole canvases, mostly transparent, made the atlas
+    // and its HD twin many times larger.
     let fw: u32 = frame.frame_width as u32;
     let fh: u32 = frame.frame_height as u32;
     let fx: u32 = frame.frame_x as u32;
     let fy: u32 = frame.frame_y as u32;
-    for y in 0..fh {
-        let dst_y: u32 = fy + y;
-        if dst_y >= full_h {
-            break;
-        }
-        let src_off: usize = (y * fw * 4) as usize;
-        let dst_off: usize = ((dst_y * full_w + fx) * 4) as usize;
-        let copy_w: u32 = fw.min(full_w.saturating_sub(fx));
-        let bytes: usize = (copy_w * 4) as usize;
-        if src_off + bytes <= frame_rgba.len() && dst_off + bytes <= full_rgba.len() {
-            full_rgba[dst_off..dst_off + bytes]
-                .copy_from_slice(&frame_rgba[src_off..src_off + bytes]);
-            full_indices[dst_off / 4..dst_off / 4 + copy_w as usize]
-                .copy_from_slice(&frame.pixels[src_off / 4..src_off / 4 + copy_w as usize]);
+    // A frame past its canvas draws nothing, as its whole transparent canvas
+    // did: one empty texel keeps its entry.
+    let width = fw.min(full_w.saturating_sub(fx)).max(1);
+    let height = fh.min(full_h.saturating_sub(fy)).max(1);
+    let inside = [fx < full_w, fy < full_h];
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let mut indices = vec![0u8; (width * height) as usize];
+    for y in 0..height {
+        let (row, at) = ((y * fw) as usize, (y * width) as usize);
+        let (Some(colours), Some(row_indices)) = (
+            frame_rgba.get(row * 4..(row + width as usize) * 4),
+            frame.pixels.get(row..row + width as usize),
+        ) else {
+            continue;
+        };
+        if inside == [true, true] {
+            rgba[at * 4..(at + width as usize) * 4].copy_from_slice(colours);
+            indices[at..at + width as usize].copy_from_slice(row_indices);
         }
     }
 
     Some(RenderedBridge {
         key: key.clone(),
-        rgba: full_rgba,
-        source_indices: full_indices,
-        width: full_w,
-        height: full_h,
-        offset_x: -((full_w / 2) as f32),
-        offset_y: -((full_h / 2) as f32) + flags.y_draw_offset(),
+        rgba,
+        source_indices: indices,
+        width,
+        height,
+        offset_x: -((full_w / 2) as f32) + fx as f32,
+        offset_y: -((full_h / 2) as f32) + flags.y_draw_offset() + fy as f32,
     })
 }
 
@@ -716,9 +742,14 @@ fn pack_bridge_pixels(
 
 /// VERA-only: with `VERA20K_HD_DUMP_TERRAIN` set, write each picture of a
 /// bridge the HD pack lacks and where it came from
-/// (`hd_terrain::dump_manifest`).
+/// (`hd_terrain::dump_manifest`): `sources` holds each SHP-drawn overlay's
+/// file and palette file.
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-fn dump_sprites(sprites: &[RenderedBridge]) {
+fn dump_sprites(
+    sprites: &[RenderedBridge],
+    sources: &HashMap<String, (String, &'static str)>,
+    theater: &str,
+) {
     use crate::render::hd_terrain::{ManifestRow, SpriteSource, dump_manifest, dump_rgba};
     if std::env::var_os("VERA20K_HD_DUMP_TERRAIN").is_none() {
         return;
@@ -734,15 +765,20 @@ fn dump_sprites(sprites: &[RenderedBridge]) {
     let sources: Vec<SpriteSource> = sprites
         .iter()
         .filter(drawn)
-        .map(|spr| SpriteSource {
-            file: spr.key.name.clone(),
-            frame: usize::from(spr.key.frame),
-            palette: String::new(),
+        .map(|spr| {
+            let (file, palette) = sources
+                .get(&spr.key.name)
+                .map_or((spr.key.name.as_str(), ""), |(file, palette)| (file.as_str(), *palette));
+            SpriteSource {
+                file: file.to_owned(),
+                frame: usize::from(spr.key.frame),
+                palette: palette.to_owned(),
+            }
         })
         .collect();
     let rows = sprites.iter().filter(drawn).zip(&sources);
     dump_manifest(
-        "",
+        theater,
         rows.map(|(spr, source)| ManifestRow {
             width: spr.width,
             height: spr.height,
@@ -828,13 +864,10 @@ fn pack_bridge_sprites(
         mip_levels,
     );
     drop((mip_chain_rgba, source_indices));
-    dump_sprites(sprites);
     let page = [atlas_width, atlas_height];
     let hd = crate::render::hd_terrain::twin_available(device)
         .then(|| hd_twin(&entries, rgba, page, mip_levels))
-        .flatten()
-        // Only the `objects` folder has pictures of bridges.
-        .filter(|twin| twin.own_cover());
+        .flatten();
     let shadow_extent = ArtExtent::of(entries.values().flat_map(|frames| {
         frames
             .iter()
@@ -865,7 +898,7 @@ fn pack_bridge_sprites(
 /// texels.
 ///
 /// SHP sprites ([`Self::push`]) are held and packed as the desktop build
-/// holds them: whole-canvas bodies, each sprite its own texels. Picture
+/// holds them, each sprite its own texels. Picture
 /// sprites come through [`Self::extend`], which every picture path of
 /// `build_bridge_atlas` calls and no SHP path does.
 #[cfg(any(
@@ -1123,6 +1156,7 @@ fn pack_bridge_sprites(
         mip_levels,
         entries,
         shadow_extent,
+        // No HD twins on the WebGL2 fallback (`hd_art::twins_on`).
         hd: None,
         shown: Default::default(),
     }

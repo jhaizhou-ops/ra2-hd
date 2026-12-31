@@ -322,12 +322,12 @@ impl DialogController {
         Some((result, self.gui.drain_events()))
     }
 
-    /// Android: a press that lands on an `Edit` arms the soft keyboard
+    /// Android and HarmonyOS: a press that lands on an `Edit` arms the soft keyboard
     /// (`app::input::ime`, `util::android_ime`), keyed by this dialog. The pages
     /// focus their edits when they open, so only a tap should bring the
     /// keyboard up over them.
     fn note_edit_press(&self) {
-        #[cfg(any(target_os = "android", target_os = "horizon"))]
+        #[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
         if self.gui.pressed_edit()
             && let Some(dialog) = self.top_id()
         {

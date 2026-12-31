@@ -875,8 +875,10 @@ pub struct SpriteAtlas {
     entries: HashMap<ShpSpriteKey, ShpSpriteEntry>,
     /// The SHP file and frame each entry's indices decoded from, for a reader
     /// that needs them on the CPU ([`Self::frame_indices`]): a handle on the
-    /// archive's bytes, not a copy. Kept and dropped with `entries`.
-    frame_sources: HashMap<ShpSpriteKey, (SharedBytes, usize)>,
+    /// archive's bytes, not a copy, with the file's digest and the house
+    /// colour its palette row takes (`render::hd_shp`). Kept and dropped with
+    /// `entries`.
+    frame_sources: HashMap<ShpSpriteKey, crate::render::hd_shp::ShpFrameSource>,
     /// Derived allocation index for these pages, not another asset/pixel cache.
     /// Source contents plus selected decoded frame identify immutable indices;
     /// logical entries retain their own palette, canvas and draw offsets.
@@ -939,6 +941,10 @@ pub struct SpriteAtlas {
     /// ([`Self::bind_hd_voxels`]); `Some(None)` once a look found none in
     /// the pack. Their HD pages are among `pages`.
     hd_voxels: Option<Option<crate::render::hd_voxel::HdVoxels>>,
+    /// VERA-only, experimental: HD art's pictures of whole SHP files
+    /// ([`Self::bind_hd_shps`]); `Some(None)` once a look found none in the
+    /// pack. Their HD pages are among `pages`.
+    hd_shps: Option<Option<crate::render::hd_shp::HdShps>>,
     /// VERA-only, experimental: where each picture frame the pages hold is,
     /// shared by every key drawn from it; None for one that draws nothing or
     /// found no page. A refresh draws only frames missing here.
@@ -1035,6 +1041,7 @@ impl SpriteAtlas {
             ),
             hd: None,
             hd_voxels: None,
+            hd_shps: None,
             picture_frames: HashMap::new(),
             picture_stream: Default::default(),
             model_page: None,
@@ -1206,7 +1213,12 @@ impl SpriteAtlas {
         let (count, mut on_pages) = (frames.len(), 0);
         // A phone's staging copies of the page uploads, retired a page's
         // worth at a time (`retire_page_upload`).
-        #[cfg(any(target_os = "android", target_os = "horizon"))]
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "horizon",
+            target_env = "ohos"
+        ))]
         let mut staged = 0u64;
         for (id, mut frame) in frames {
             // As the budget draws a frame again (`redraw_page_sprites`): a
@@ -1222,7 +1234,12 @@ impl SpriteAtlas {
                     .add_frame(&gpu, &mut atlas, &id, frame.canvas, &frame.sprite);
             drop(frame);
             if let Some((place, uploaded)) = placed {
-                #[cfg(any(target_os = "android", target_os = "horizon"))]
+                #[cfg(any(
+                    target_os = "android",
+                    target_os = "ios",
+                    target_os = "horizon",
+                    target_env = "ohos"
+                ))]
                 if uploaded > 0 {
                     staged += uploaded;
                     if staged >= 32 << 20 {
@@ -1230,7 +1247,12 @@ impl SpriteAtlas {
                         staged = 0;
                     }
                 }
-                #[cfg(not(any(target_os = "android", target_os = "horizon")))]
+                #[cfg(not(any(
+                    target_os = "android",
+                    target_os = "ios",
+                    target_os = "horizon",
+                    target_env = "ohos"
+                )))]
                 let _ = uploaded;
                 if Some(place.page) != self.picture_budget.blank() {
                     on_pages += 1;
@@ -1238,7 +1260,12 @@ impl SpriteAtlas {
                 atlas.frames.insert(id, Some(place));
             }
         }
-        #[cfg(any(target_os = "android", target_os = "horizon"))]
+        #[cfg(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "horizon",
+            target_env = "ohos"
+        ))]
         if staged > 0 {
             crate::render::picture_zoom::retire_page_upload(device, queue);
         }
@@ -1253,8 +1280,8 @@ impl SpriteAtlas {
     /// stored frame rectangle, `pixel_size` wide), decoded again from its
     /// file; None for a key this atlas did not render.
     pub fn frame_indices(&self, key: &ShpSpriteKey) -> Option<Vec<u8>> {
-        let (shp, frame) = self.frame_sources.get(key)?;
-        ShpFile::decode_frame(shp, *frame).ok()
+        let source = self.frame_sources.get(key)?;
+        ShpFile::decode_frame(&source.shp, source.frame).ok()
     }
 
     /// Look up the atlas entry for a given sprite key.
@@ -1272,6 +1299,15 @@ impl SpriteAtlas {
         if let Some(entry) = self.picture_stream.entry(key) {
             return Some(entry);
         }
+        // A frame of an SHP the pack has a picture of draws from it or 1x,
+        // never from a twin page, which it would hold for good.
+        if let Some(Some(shps)) = &self.hd_shps
+            && shps.active()
+            && let Some(source) = self.frame_sources.get(key)
+            && let Some(entry) = shps.entry(key, source)
+        {
+            return entry.or_else(|| self.entries.get(key));
+        }
         if let Some(Some(hd)) = &self.hd
             && let Some(entry) = hd.entry(key)
         {
@@ -1284,6 +1320,13 @@ impl SpriteAtlas {
         if let Some(entry) = self.entries.get(key) {
             self.picture_budget.drawn(key, entry);
         }
+        self.entries.get(key)
+    }
+
+    /// `key`'s entry as the atlas drew it at game pixels, never an HD one:
+    /// for what reads the SHP frame's own size, whatever picture draws it
+    /// zoomed in.
+    pub fn native_entry(&self, key: &ShpSpriteKey) -> Option<&ShpSpriteEntry> {
         self.entries.get(key)
     }
 
@@ -1348,8 +1391,8 @@ impl SpriteAtlas {
             &palette_rows,
             |key| {
                 let entry = *entries.get(key)?;
-                let (shp, frame) = sources.get(key)?;
-                let indices = ShpFile::decode_frame(shp, *frame).ok()?;
+                let source = sources.get(key)?;
+                let indices = ShpFile::decode_frame(&source.shp, source.frame).ok()?;
                 Some((entry, indices))
             },
         );
@@ -1383,6 +1426,41 @@ impl SpriteAtlas {
             &mut self.picture_pages,
             on,
             files,
+        );
+        if added && let Some(ramps) = ramps() {
+            batch.write_picture_ramps(queue, &ramps);
+        }
+    }
+
+    /// VERA-only, experimental (docs/en/hd-art.md "SHP pictures"): the
+    /// frame's hook for HD art's pictures of whole SHP files, `on` as
+    /// [`Self::bind_hd_art`]'s. `ramps` gives the house ramps the pictures
+    /// read (`picture_atlas::ramp_strip`).
+    pub fn bind_hd_shps(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        camera_zoom: f32,
+        on: bool,
+        ramps: impl FnOnce() -> Option<Vec<u8>>,
+    ) {
+        if on && self.hd_shps.is_none() {
+            self.hd_shps = Some(crate::render::hd_shp::HdShps::open());
+        }
+        let Some(Some(shps)) = &mut self.hd_shps else {
+            return;
+        };
+        let added = shps.frame(
+            device,
+            queue,
+            batch,
+            &mut self.pages,
+            &mut self.picture_pages,
+            &self.entries,
+            &self.frame_sources,
+            camera_zoom,
+            on,
         );
         if added && let Some(ramps) = ramps() {
             batch.write_picture_ramps(queue, &ramps);
@@ -1567,8 +1645,15 @@ impl SpriteAtlas {
             Some(entry) => {
                 self.physical_frames
                     .insert(sprite.physical_frame(), placement);
-                self.frame_sources
-                    .insert(sprite.key.clone(), (sprite.shp.clone(), sprite.frame));
+                self.frame_sources.insert(
+                    sprite.key.clone(),
+                    crate::render::hd_shp::ShpFrameSource {
+                        shp: sprite.shp.clone(),
+                        frame: sprite.frame,
+                        digest: sprite.source_digest,
+                        house: sprite.house,
+                    },
+                );
                 self.entries.insert(sprite.key.clone(), entry);
             }
             None => {
@@ -1817,6 +1902,9 @@ struct RenderedShpSprite {
     offset_y: f32,
     canvas_rect: [f32; 4],
     extended: bool,
+    /// The house colour its palette row takes, None when the row keeps
+    /// indices 16–31 as they are ([`shp_render_palette`]).
+    house: Option<HouseColorIndex>,
     custom_palette: bool,
 }
 
@@ -3662,6 +3750,9 @@ struct ShpRasterKey {
     /// The palette its frame resolves through ([`shp_render_palette`]), in
     /// [`ShpRasterWork::render_palettes`].
     palette: usize,
+    /// The house colour that palette takes, None when it keeps indices
+    /// 16–31 as they are.
+    house: Option<HouseColorIndex>,
     infantry: bool,
     /// A bound cell-drawer animation: the refresh is abandoned when its frame
     /// cannot be drawn.
@@ -3761,6 +3852,10 @@ impl ShpRasterWork {
                         raster.custom_palette,
                         &mut rows,
                     )
+                })
+                .map(|sprite| RenderedShpSprite {
+                    house: raster.house,
+                    ..sprite
                 });
             match sprite {
                 Some(sprite) => rendered.push(sprite),
@@ -3815,6 +3910,15 @@ impl ShpRasterWork {
 }
 
 /// The bookkeeping a build or refresh publishes with its frames.
+/// HarmonyOS: what a growth's picture thread made
+/// ([`ShpAtlasUpload::draw_picture_batches_off_thread`]).
+#[cfg(target_env = "ohos")]
+#[derive(Default)]
+pub struct OffThreadPictures {
+    drawn: Vec<crate::render::picture_atlas::PreparedPictures>,
+    bounds: Vec<(String, [i32; 4])>,
+}
+
 pub struct ShpAtlasUpload {
     started: Instant,
     /// Prepared without an atlas: a map-load build, which publishes the
@@ -3835,6 +3939,13 @@ pub struct ShpAtlasUpload {
     pictures: crate::render::picture_atlas::PreparedPictures,
     picture_unrenderable: Vec<ShpSpriteKey>,
     picture_batches: std::collections::VecDeque<PictureBatch>,
+    /// HarmonyOS: `picture_batches` already drawn off the UI thread
+    /// ([`Self::draw_picture_batches_off_thread`]), in batch order.
+    #[cfg(target_env = "ohos")]
+    drawn_picture_batches: Vec<crate::render::picture_atlas::PreparedPictures>,
+    /// HarmonyOS: new buildings whose bounds the picture thread measures.
+    #[cfg(target_env = "ohos")]
+    deferred_bounds: Vec<(String, [Option<crate::render::picture_atlas::LocatedPicture>; 3])>,
 }
 
 impl ShpAtlasUpload {
@@ -3870,6 +3981,16 @@ impl ShpAtlasUpload {
         atlas: &mut Option<SpriteAtlas>,
     ) -> bool {
         let mut upload = self;
+        // HarmonyOS: deferred bounds no picture thread measured.
+        #[cfg(target_env = "ohos")]
+        for (type_id, [body, buildup, bib]) in std::mem::take(&mut upload.deferred_bounds) {
+            let bounds = crate::render::picture_atlas::deferred_building_bounds(
+                body.as_ref(),
+                buildup.as_ref(),
+                bib.as_ref(),
+            );
+            upload.building_type_bounds.insert(type_id, bounds);
+        }
         let pictures = upload.take_pictures();
         let previous_count = atlas.as_ref().map_or(0, SpriteAtlas::sprite_count);
         let atlas = match atlas {
@@ -3886,6 +4007,16 @@ impl ShpAtlasUpload {
             None => atlas.insert(pack_sprites(device, queue, batch, rendered, rows)),
         };
         let mut buffered = BufferedPictureFrames::default();
+        #[cfg(target_env = "ohos")]
+        {
+            let mut drawn_batches = std::mem::take(&mut upload.drawn_picture_batches);
+            let count = drawn_batches.len();
+            for (index, mut drawn) in drawn_batches.drain(..).enumerate() {
+                let last = index + 1 == count && upload.picture_batches.is_empty();
+                buffered.coalesce(&mut drawn, last);
+                atlas.append_pictures(device, queue, batch, drawn);
+            }
+        }
         while let Some(group) = upload.picture_batches.pop_front() {
             let mut drawn = group.draw();
             buffered.coalesce(&mut drawn, upload.picture_batches.is_empty());
@@ -3894,6 +4025,51 @@ impl ShpAtlasUpload {
         atlas.append_pictures(device, queue, batch, pictures);
         upload.publish(atlas, previous_count, unrenderable);
         true
+    }
+
+    /// HarmonyOS: start drawing this growth's picture batches on a thread of
+    /// their own, so publishing only uploads them; the UI thread, which the
+    /// system ends past 6 seconds held, no longer decodes them.
+    #[cfg(target_env = "ohos")]
+    pub fn draw_picture_batches_off_thread(
+        &mut self,
+    ) -> Option<std::sync::mpsc::Receiver<OffThreadPictures>> {
+        if self.picture_batches.is_empty() && self.deferred_bounds.is_empty() {
+            return None;
+        }
+        let batches = std::mem::take(&mut self.picture_batches);
+        let deferred = std::mem::take(&mut self.deferred_bounds);
+        let (send, receive) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("picture-growth".into())
+            .spawn(move || {
+                let bounds = crate::sim::parallel::map_wide(&deferred, |(type_id, [body, buildup, bib])| {
+                    (
+                        type_id.clone(),
+                        crate::render::picture_atlas::deferred_building_bounds(
+                            body.as_ref(),
+                            buildup.as_ref(),
+                            bib.as_ref(),
+                        ),
+                    )
+                });
+                let drawn: Vec<_> = batches.into_iter().map(PictureBatch::draw).collect();
+                let _ = send.send(OffThreadPictures { drawn, bounds });
+            });
+        match spawned {
+            Ok(_) => Some(receive),
+            Err(error) => {
+                log::warn!("Picture growth thread not started: {error}");
+                None
+            }
+        }
+    }
+
+    /// HarmonyOS: the batches [`Self::draw_picture_batches_off_thread`] drew.
+    #[cfg(target_env = "ohos")]
+    pub fn set_drawn_picture_batches(&mut self, pictures: OffThreadPictures) {
+        self.drawn_picture_batches = pictures.drawn;
+        self.building_type_bounds.extend(pictures.bounds);
     }
 
     /// The frames drawn from declared pictures, for
@@ -3939,6 +4115,10 @@ impl ShpAtlasUpload {
             pictures: _,
             picture_batches: _,
             picture_unrenderable,
+            #[cfg(target_env = "ohos")]
+            drawn_picture_batches: _,
+            #[cfg(target_env = "ohos")]
+            deferred_bounds: _,
         } = self;
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         if initial {
@@ -3979,7 +4159,7 @@ impl ShpAtlasUpload {
         );
         // The match-start memory peak is what the low-memory killer sees
         // (docs/en/android.md, "Memory at match start"): the log carries it.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
         if initial {
             crate::util::android_memory::release_free_memory();
             crate::util::android_memory::log_resident("the sprite atlas build");
@@ -4397,6 +4577,7 @@ fn render_shp_frame(
         offset_y: offset_y + fy as f32,
         canvas_rect: [offset_x, offset_y, full_w as f32, full_h as f32],
         extended: frame.format & 2 != 0,
+        house: None,
         custom_palette,
     })
 }
@@ -4589,6 +4770,7 @@ fn render_harvest_overlay_frames(
             offset_y,
             canvas_rect: [offset_x, offset_y, fw as f32, fh as f32],
             extended: frame.format & 2 != 0,
+            house: None,
             custom_palette: false,
         });
     }

@@ -28,7 +28,9 @@ pub fn shell_cursor_sprite<'a>(
     }
     // Outside the client area, or over an inactive window, the system arrow
     // owns the pointer; mouse.shp would otherwise stay painted next to it.
-    if !platform.owns_pointer() {
+    if !platform.owns_pointer()
+        || crate::app::input::hardware_cursor::finger_hides_cursor(input)
+    {
         return None;
     }
     let cursor = presentation.shell_cursor()?;
@@ -41,7 +43,12 @@ pub fn shell_cursor_sprite<'a>(
     if crate::app::input::hardware_cursor::takes_shell_cursor(platform, renderer, screen, input) {
         return None;
     }
-    let texture = &sequence.frames.first()?.texture;
+    let texture = cursor.texture(
+        &renderer.gpu,
+        &renderer.batch_renderer,
+        crate::app::types::CursorId::Default,
+        0,
+    )?;
     let scale = cursor_ctx.scale;
     Some((
         texture,

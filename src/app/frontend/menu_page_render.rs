@@ -674,10 +674,13 @@ pub fn render_menu_page(
     // timer (`0x006071E0`; the teardown also stops it with 0x4E2), so the
     // shell background shows and the movie clock starts after the slide.
     let sliding = exit_wave.is_some() || chrome.first_paint_slide().is_some();
-    if !movie::step_ra2ts_movie(platform, &renderer.gpu, main_menu, !sliding) {
+    let wide_main_menu = settings.wide_main_menu();
+    let layout = page.layout(&renderer.gpu, wide_main_menu);
+    let title_screen = movie::wide_title_draws(renderer, shell_art, &layout);
+    let movie_shown = !sliding && title_screen.is_none();
+    if !movie::step_ra2ts_movie(platform, &renderer.gpu, main_menu, movie_shown) {
         return Ok(MenuPageRenderResult::Fallback);
     }
-    let wide_main_menu = settings.wide_main_menu();
     let tree = page.tree(
         &renderer.gpu,
         main_menu.single_player_shell_state(),
@@ -685,7 +688,6 @@ pub fn render_menu_page(
         dialogs,
         wide_main_menu,
     );
-    let layout = page.layout(&renderer.gpu, wide_main_menu);
     movie::sync_wide_backdrop(renderer, shell_art, main_menu, &layout, page.wide_page());
     let status_key = page.status_key(dialogs);
     let panel = page_panel_state(
@@ -700,21 +702,28 @@ pub fn render_menu_page(
         None,
         None,
     );
+    let panel = PanelState {
+        status: panel.status.filter(|_| title_screen.is_none()),
+        ..panel
+    };
     let title = page.spec().title_key;
     let mut frame = FamilyFrame::new("Menu Page Shell", &layout, panel, title);
     // Menu pages have no parent background under the movie; while a slide
-    // runs the RA2TS area shows the shell background instead.
-    frame.backdrop = sliding;
-    frame.wide = movie::wide_backdrop_draws(
-        renderer,
-        shell_art,
-        main_menu.movie(),
-        &layout,
-        page.wide_page(),
-    );
+    // runs the RA2TS area shows the shell background instead. A title
+    // picture shows in place of both.
+    frame.backdrop = sliding && title_screen.is_none();
+    frame.wide = title_screen.or_else(|| {
+        movie::wide_backdrop_draws(
+            renderer,
+            shell_art,
+            main_menu.movie(),
+            &layout,
+            page.wide_page(),
+        )
+    });
     frame
         .under
-        .extend(movie::movie_draw(main_menu.movie(), layout.movie).filter(|_| !sliding));
+        .extend(movie::movie_draw(main_menu.movie(), layout.movie).filter(|_| movie_shown));
     let frame = frame.on(dialogs, page.dialog(), &tree);
     encode_family_page(
         platform,
@@ -899,14 +908,6 @@ pub fn encode_family_page(
         (!is_wide).then_some(layout.lower_strip),
         screen.w,
     );
-    if is_wide {
-        panel_sprites.extend(shell_paint::paint_wide_lower_strip(
-            menu_chrome.lower_side_large_lwscrnl,
-            layout.lower_strip,
-            scale,
-            shell_paint::CHROME_DEPTH,
-        ));
-    }
     panel_sprites.extend(panel.monitor.and_then(|frame| {
         shell_paint::paint_warning_monitor(menu_chrome, layout.warning_monitor, frame, scale)
     }));
@@ -1113,20 +1114,20 @@ mod tests {
         let render_pass = encoder
             .find("encoder.begin_render_pass")
             .expect("complete shell render pass");
-        let cursor = encoder.find("if let (Some((texture, _))").expect("cursor");
+        let cursor = encoder
+            .find("Shell cursor after retained composition")
+            .expect("cursor");
         let retained = encoder
             .find("stage_cursor_free_composition(")
             .expect("cursor-free backing");
-        let pass_end = encoder
-            .rfind("drop(pass);")
-            .expect("cursor render pass end");
         let present = encoder.find("presenter.encode_present(").expect("present");
         assert!(source_view < render_pass);
         assert!(render_pass < cursor);
         assert!(render_pass < retained);
         assert!(retained < cursor);
-        assert!(cursor < pass_end);
-        assert!(pass_end < present);
+        // The cursor's pass is a block of its own: the borrow of the encoder
+        // ends it before the presentation.
+        assert!(cursor < present);
 
         // Steady dispatch presents the page directly to the swapchain.
         let app_source = include_str!("../frame.rs");

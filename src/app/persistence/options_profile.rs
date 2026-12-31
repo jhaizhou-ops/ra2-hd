@@ -252,7 +252,8 @@ pub struct RetailOptionsProfile {
     /// `[VERA] WideMainMenu=`: the main menu, Single Player, Movies & Credits, the offline
     /// Skirmish page and Options fill a window wide enough for each (their
     /// `wide` layouts).
-    /// Named for the first of them. Off by default; presentation only.
+    /// Named for the first of them. Off by default except on iOS;
+    /// presentation only.
     wide_main_menu: bool,
     campaign_wide_layout: bool,
     campaign_faction_colors: bool,
@@ -444,7 +445,8 @@ pub struct RetailOptionsProfile {
     /// final frame pass reads it live, and the simulation never sees it.
     color_vision: crate::ui::main_menu_dialogs::options::ColorVisionMode,
     /// `[VERA] HdArt=`: HD art (`render::hd_switch`), the HD art over the
-    /// wheel-zoomed world, off by default; the Options list and the HD art key
+    /// wheel-zoomed world, on by default (Red Alert 2 HD ships with its pack;
+    /// without one it draws nothing); the Options list and the HD art key
     /// (Page Up) set it. Client presentation only: the frame reads it live,
     /// and the simulation never sees it.
     hd_art_on: bool,
@@ -640,7 +642,7 @@ impl Default for RetailOptionsProfile {
             network_card: 0,
             network_destination: String::new(),
             wol_preferences: Default::default(),
-            full_screen: false,
+            full_screen: default_full_screen(),
             zoom: crate::ui::main_menu_dialogs::options::Zoom::Auto,
             original_shape: false,
             sidebar: crate::ui::main_menu_dialogs::options::SidebarSize::Normal,
@@ -668,7 +670,9 @@ impl Default for RetailOptionsProfile {
             graphics_api: GraphicsApi::Auto,
             hd_radar: false,
             smooth_online_menus: false,
-            wide_main_menu: false,
+            // A phone's screen is far wider than 4:3, so a phone or tablet
+            // lays menus out across it unless the player turns it off.
+            wide_main_menu: cfg!(any(target_os = "ios", target_os = "android", target_env = "ohos")),
             campaign_wide_layout: false,
             campaign_faction_colors: false,
             campaign_wait_for_input: false,
@@ -711,7 +715,8 @@ impl Default for RetailOptionsProfile {
             npatch: crate::util::npatch_launch::NpatchSetting::Auto,
             phobos: crate::util::phobos_launch::PhobosSetting::Auto,
             color_vision: crate::ui::main_menu_dialogs::options::ColorVisionMode::Off,
-            hd_art_on: false,
+            // Red Alert 2 HD plays in HD from the first start.
+            hd_art_on: true,
             font: Default::default(),
             chat_translation: Default::default(),
             language: None,
@@ -1870,7 +1875,7 @@ impl RetailOptionsProfile {
     pub fn scroll_wheel_queue(&self) -> bool {
         self.scroll_wheel_queue
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     pub fn touch_controls(&self) -> bool {
         self.touch_controls
     }
@@ -2352,11 +2357,11 @@ macro_rules! stored_box {
             C::DistanceSound => $($borrow)+ $profile.distance_sound,
             C::ShiftQueue => $($borrow)+ $profile.shift_queue,
             C::AutoRepair => $($borrow)+ $profile.auto_repair,
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             C::Ra2Mode => $($borrow)+ $profile.ra2_mode,
             C::MouseWheelZoom => $($borrow)+ $profile.mouse_wheel_zoom,
             C::ScrollWheelQueue => $($borrow)+ $profile.scroll_wheel_queue,
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
             C::TouchControls => $($borrow)+ $profile.touch_controls,
             #[cfg(target_os = "android")]
             C::TouchCameraStick => $($borrow)+ $profile.touch_camera_stick,
@@ -2925,6 +2930,16 @@ fn encode_net_id(progress: MovieProgress) -> String {
     );
     let units: Vec<u16> = text.encode_utf16().collect();
     crate::rules::ini_value::encode_comma_hex_utf16(&flip_net_id_units(&units))
+}
+
+/// Whether a first launch opens full screen: on a HarmonyOS PC, a game fills
+/// the screen; elsewhere it opens windowed, as before.
+fn default_full_screen() -> bool {
+    #[cfg(target_env = "ohos")]
+    if crate::ohos_hud::desktop() {
+        return true;
+    }
+    false
 }
 
 #[cfg(all(test, tests_app_leaf))]
@@ -3785,12 +3800,12 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         }
     }
 
-    /// HD art starts off (the original picture) and `HdArt=` survives the
-    /// profile writer.
+    /// HD art starts on (Red Alert 2 HD) and `HdArt=` survives the profile
+    /// writer.
     #[test]
     fn hd_art_reads_and_round_trips() {
         let startup = RetailStartupOptions::default();
-        assert!(!load_snapshot(&startup, b"").retained_profile.hd_art_on);
+        assert!(load_snapshot(&startup, b"").retained_profile.hd_art_on);
         let input = b"[VERA]\nHdArt=yes\nUnowned=keep\n";
         let profile = load_snapshot(&startup, input).retained_profile;
         assert!(profile.hd_art_on);

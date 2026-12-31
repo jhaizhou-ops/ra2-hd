@@ -49,7 +49,7 @@ use vera20k_ui::ui;
 use vera20k_util::util;
 
 #[cfg(any(
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 use vera20k_app_leaf::touch_hud;
@@ -106,7 +106,7 @@ pub mod app {
     pub mod chrono_screen;
     pub mod commander_feedback;
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     pub mod mobile_hud;

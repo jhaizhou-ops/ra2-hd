@@ -24,7 +24,7 @@ use crate::app::types::ImeState;
 use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::BitFont;
 use crate::render::hud_paint::{HudPaint, Material};
-use crate::render::movie_backdrop::{WidePage, beside_panel};
+use crate::render::movie_backdrop::{WidePage, picture_area};
 use crate::ui::main_menu_dialogs::options::OptionsDialogState;
 use crate::ui::main_menu_dialogs::options::shell::{Control, LauncherOptionsLayout};
 use crate::ui::shell::controller::DialogController;
@@ -178,15 +178,14 @@ pub fn launcher_background_instances(
     out
 }
 
-/// A wide page's panel and lower strip, over the background the compositor
-/// draws first ([`wide_background`]).
+/// A wide page's panel, over the background the compositor draws first
+/// ([`wide_background`]).
 pub fn wide_panel_instances(
     atlas: &SkirmishShellChromeAtlas,
     common: &SkirmishShellLayout,
 ) -> Vec<SpriteInstance> {
     let mut out = Vec::new();
     push_right_panel_base_instances(&mut out, atlas, common, false);
-    push_wide_lower_strip_instances(&mut out, atlas, common);
     out
 }
 
@@ -196,7 +195,7 @@ pub fn wide_background(
     page: WidePage,
     common: &SkirmishShellLayout,
 ) -> (WidePage, [RectPx; 2]) {
-    let beside = beside_panel(common.right_panel.top.x, common.scale);
+    let beside = picture_area(common.scale);
     (page, [beside, common.screen])
 }
 

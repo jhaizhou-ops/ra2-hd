@@ -56,6 +56,7 @@ pub mod graphics_loss;
 pub mod hd_art;
 pub mod hd_ground;
 pub mod hd_loader;
+pub mod hd_shp;
 pub mod hd_switch;
 pub mod hd_terrain;
 pub mod hd_tilt;

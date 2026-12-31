@@ -799,7 +799,7 @@ struct WideFrame {
 fn wide_frame(screen_w: u32, screen_h: u32) -> Option<WideFrame> {
     let scale = crate::ui::shell::geom::shell_scale(screen_w as i32, screen_h as i32)
         .anchored_right();
-    let spare = (scale.dialog_rect().x as f32 / scale.factor()).floor() as i32;
+    let spare = (scale.spare_left() as f32 / scale.factor()).floor() as i32;
     let content = spare + SHELL_BASE_W - RIGHT_PANEL_WIDTH;
     (content >= WIDE_W + 2 * WIDE_MARGIN).then(|| WideFrame {
         scale,

@@ -2228,11 +2228,11 @@ pub fn handle_skirmish_shell_key_input(
     bit_font: &BitFont,
     skirmish_shell: &mut SkirmishShellState,
     dialogs: &mut DialogController,
-    code: KeyCode,
+    code: Option<KeyCode>,
     text: Option<&str>,
 ) -> bool {
     let shift = platform.modifiers.live().shift_key();
-    let event = crate::ui::shell::controller::gui_input(Some(code), shift, text);
+    let event = crate::ui::shell::controller::gui_input(code, shift, text);
     let focused =
         crate::ui::skirmish_shell::page::key(dialogs, skirmish_shell, event, |text| {
             bit_font.text_width(text)

@@ -297,8 +297,9 @@ says otherwise).
   art is (below, `render::picture_zoom`), sampled at the level the camera
   needs: the frame's mean at 1x, the art's own pixels zoomed in. The draws'
   palette light, A plane and index masks work on it as on any picture
-  page. Health bars under the wheel zoom are drawn at window pixels and
-  stay 1x.
+  page. Health bars under the wheel zoom grow by whole steps at window
+  pixels (`ui_overlays::unit_strip_pixel_zoom`) and sample the picture at
+  that size: at 200% a 4x picture's half-pixel detail shows.
 - **The cursors** are not tactical sprites. The window system's image
   (`hardware_cursor`) is the frame resampled to the size the SHP's would take
   (canvas times menu or zoom scale, window pixels), by the area each window

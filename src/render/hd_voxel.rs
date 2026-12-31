@@ -64,10 +64,18 @@ const PAGE_LEVELS: u32 = 2;
 /// The HD pages' byte budget, about two models a page. Half on a phone or
 /// tablet, whose memory the whole app shares
 /// (`picture_stream::DEFAULT_BUDGET_MB`).
-#[cfg(not(any(target_os = "android", target_os = "horizon")))]
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "horizon",
+    target_env = "ohos"
+)))]
 const PAGE_BUDGET: u64 = 512 << 20;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const PAGE_BUDGET: u64 = 256 << 20;
+/// Three pages on HarmonyOS (`picture_stream::DEFAULT_BUDGET_MB`).
+#[cfg(target_env = "ohos")]
+const PAGE_BUDGET: u64 = 108 << 20;
 #[cfg(target_os = "horizon")]
 const PAGE_BUDGET: u64 = 192 << 20;
 

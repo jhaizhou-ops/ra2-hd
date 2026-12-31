@@ -105,10 +105,17 @@ pub enum WidePage {
     InGameAllied,
     InGameSoviet,
     InGameYuri,
+    /// The title screen: the whole window, logo and all, in place of the
+    /// menu movie, its monitor and the version line on the pages that show
+    /// the movie. Only its own picture shows there.
+    Title,
+    /// RA2 Mode's title screen, with that edition's logo; without it RA2
+    /// Mode shows [`Self::Title`].
+    TitleRa2,
 }
 
 impl WidePage {
-    const COUNT: usize = Self::InGameYuri as usize + 1;
+    const COUNT: usize = Self::TitleRa2 as usize + 1;
 
     /// The picture for a match's menus under `theme`'s sidebar.
     pub const fn in_game(theme: SidebarTheme) -> Self {
@@ -126,6 +133,16 @@ impl WidePage {
             1 if ra2_mode => &[Self::ScoreSovietRa2, Self::ScoreSoviet],
             1 => &[Self::ScoreSoviet],
             _ => &[Self::ScoreYuri],
+        }
+    }
+
+    /// The title screens for the edition, the first one there is: each
+    /// edition shows its own logo.
+    pub fn title(ra2_mode: bool) -> &'static [Self] {
+        if ra2_mode {
+            &[Self::TitleRa2, Self::Title]
+        } else {
+            &[Self::Title]
         }
     }
 
@@ -170,6 +187,8 @@ impl WidePage {
             Self::InGameAllied => "MenuBackground-InGameAllied.png",
             Self::InGameSoviet => "MenuBackground-InGameSoviet.png",
             Self::InGameYuri => "MenuBackground-InGameYuri.png",
+            Self::Title => "MenuBackground-Title.png",
+            Self::TitleRa2 => "MenuBackground-Title_ra2.png",
         }
     }
 }
@@ -438,17 +457,13 @@ impl MovieBackdrop {
     }
 }
 
-/// Where a wide page without the movie draws the player's picture: the space
-/// left of its docked panel, which starts at `panel_x`, and above the lower
-/// strip. The 4:3 page's background ends there too, so neither covers a
-/// frame around the picture.
-pub fn beside_panel(panel_x: i32, scale: ShellScale) -> RectPx {
-    let page = scale.scale_rect(RectPx::new(0, 0, 1, PARENT_BACKGROUND_H));
-    RectPx::new(0, 0, panel_x, page.y + page.h)
+/// Where a wide page without the movie draws the player's picture: the whole
+/// window, under its docked panel and on past it where the screen keeps the
+/// panel clear of its edge ([`ShellScale::safe_sides`]). A wide page has no
+/// lower strip, so the picture runs to the window's foot.
+pub fn picture_area(scale: ShellScale) -> RectPx {
+    scale.window()
 }
-
-/// The authored height of the 4:3 page's background, MNSCRNL.
-const PARENT_BACKGROUND_H: i32 = 568;
 
 /// One copy of the picture in [`MovieBackdrop::around_movie`], cut to the
 /// screen: its place across it and the part of the picture's width it shows,

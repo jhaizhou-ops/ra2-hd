@@ -45,7 +45,7 @@
 // The module stays compiled on every host so its gestures keep their tests
 // there; only the call site is Windows-bound.
 #![cfg_attr(
-    target_os = "linux",
+    all(target_os = "linux", not(target_env = "ohos")),
     expect(dead_code, reason = "only the Windows input path calls it")
 )]
 
@@ -111,6 +111,10 @@ pub struct TouchOutput {
     pub tapped: bool,
     /// The right click in `events` is a two-finger tap, not a long press.
     pub two_finger_tap: bool,
+    /// The touch HUD's second finger landed on a select box: the caller drops
+    /// the box and the left press without a release, so nothing is selected
+    /// or ordered.
+    pub cancel_drag: bool,
 }
 
 /// One step of the two-finger gesture, in window pixels: the map point under
@@ -189,10 +193,10 @@ pub struct TouchMouseMapper {
     /// must not fire the context button. Cleared on the next fresh touch or
     /// when it turns into a select drag.
     suppress_tap: bool,
-    /// When the second finger landed, while the two can still be a tap. Set
-    /// only for two fresh fingers; cleared when they move, when a third lands
-    /// or when one is cancelled.
-    two_finger_tap: Option<Instant>,
+    /// When the second finger landed and the pair's centre then, while the
+    /// two can still be a tap. Set only for two fresh fingers; cleared when
+    /// they move, when a third lands or when one is cancelled.
+    two_finger_tap: Option<(Instant, PhysicalPosition<f64>)>,
     /// The browser touch HUD is on for this touch: a long press is
     /// [`TouchOutput::held`] instead of the right button, and a tap reports
     /// [`TouchOutput::tapped`]. Off everywhere else.
@@ -205,6 +209,10 @@ pub struct TouchMouseMapper {
     /// touch do not use this flag. Caller clears this over the minimap,
     /// while targeting, and over in-game overlays.
     one_finger_pan: bool,
+    /// A tablet's original sidebar outside its radar: a lone finger's drag
+    /// there does nothing, as the press would buy the cameo it starts on.
+    /// The caller sets it as each finger lands.
+    drag_drops: bool,
 }
 
 impl TouchMouseMapper {
@@ -221,6 +229,7 @@ impl TouchMouseMapper {
             hud: false,
             held_at_release: false,
             one_finger_pan: false,
+            drag_drops: false,
         }
     }
 
@@ -234,6 +243,12 @@ impl TouchMouseMapper {
     /// caller sets it as that finger lands.
     pub fn set_touch_hud(&mut self, hud: bool) {
         self.hud = hud;
+    }
+
+    /// Whether a lone finger's drag from where this finger lands does
+    /// nothing ([`TouchMouseMapper::drag_drops`]).
+    pub fn set_drag_drops(&mut self, drops: bool) {
+        self.drag_drops = drops;
     }
 
     /// The touch HUD's long press on empty ground draws the select box from
@@ -252,6 +267,29 @@ impl TouchMouseMapper {
                 button: MouseButton::Left,
             }),
             None,
+        ]
+    }
+
+    /// The touch HUD's long press on a tablet's original sidebar: the right
+    /// click the original takes there (a cameo's hold or cancel), at the
+    /// spot the finger landed. The rest of the touch does nothing.
+    pub fn begin_held_right(&mut self, device_id: DeviceId) -> TouchSynthetics {
+        if self.gesture != Gesture::Held {
+            return none();
+        }
+        self.gesture = Gesture::Done;
+        [
+            Some(Self::cursor_at(device_id, self.origin)),
+            Some(WindowEvent::MouseInput {
+                device_id,
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+            }),
+            Some(WindowEvent::MouseInput {
+                device_id,
+                state: ElementState::Released,
+                button: MouseButton::Right,
+            }),
         ]
     }
 
@@ -352,7 +390,7 @@ impl TouchMouseMapper {
                     touch,
                     now,
                     scale,
-                    in_game && cfg!(target_os = "android"),
+                    in_game && cfg!(native_hud),
                 );
                 self.finger_remove(touch.id);
                 let held = std::mem::take(&mut self.held_at_release);
@@ -498,21 +536,18 @@ impl TouchMouseMapper {
             [Some(Self::cursor_moved(touch)), None, None]
         } else {
             // Second finger: take over as the camera pan, releasing the
-            // select button the first finger may hold.
-            let release = match self.gesture {
-                Gesture::Drag => Some(Self::mouse_input(
-                    touch,
-                    ElementState::Released,
-                    MouseButton::Left,
-                )),
-                Gesture::Pending | Gesture::Pan { .. } | Gesture::Held | Gesture::Done => None,
-            };
-            // A finger already dragging, held, or left over from a pan is not
-            // the first half of a tap.
-            self.two_finger_tap =
-                (self.gesture == Gesture::Pending && !self.suppress_tap).then_some(now);
+            // select button the first finger may hold. With the touch HUD the
+            // box is cancelled instead, since a release would commit it.
+            let dragging = matches!(self.gesture, Gesture::Drag);
+            let cancel_drag = dragging && self.hud;
+            let release = (dragging && !self.hud)
+                .then(|| Self::mouse_input(touch, ElementState::Released, MouseButton::Left));
             let centroid = self.centroid();
             let spread = self.spread();
+            // A finger already dragging, held, or left over from a pan is not
+            // the first half of a tap.
+            self.two_finger_tap = (self.gesture == Gesture::Pending && !self.suppress_tap)
+                .then_some((now, centroid));
             self.gesture = Gesture::Pan {
                 origin: centroid,
                 last: centroid,
@@ -520,11 +555,14 @@ impl TouchMouseMapper {
                 landed: spread,
                 zooming: false,
             };
-            [
-                release,
-                Some(Self::cursor_at(touch.device_id, centroid)),
-                None,
-            ]
+            return TouchOutput {
+                cancel_drag,
+                ..TouchOutput::events([
+                    release,
+                    Some(Self::cursor_at(touch.device_id, centroid)),
+                    None,
+                ])
+            };
         };
         TouchOutput::events(events)
     }
@@ -558,6 +596,16 @@ impl TouchMouseMapper {
                     // Long press: fire the context click right away.
                     self.gesture = Gesture::Done;
                     return TouchOutput::events(Self::click_at(touch, MouseButton::Right));
+                }
+                if distance(touch.location, self.origin) > threshold
+                    && (self.drag_drops || (self.hud && self.suppress_tap && !self.one_finger_pan))
+                {
+                    // With the touch HUD a finger left over from a two-finger
+                    // gesture never draws a box: it would replace the
+                    // selection as the hand leaves the pan.
+                    // A slide on a tablet's sidebar: no press, no tap.
+                    self.gesture = Gesture::Done;
+                    return TouchOutput::events([Some(Self::cursor_moved(touch)), None, None]);
                 }
                 if distance(touch.location, self.origin) > threshold {
                     // One-finger pan (touch HUD only): immediate drag moves the
@@ -618,6 +666,12 @@ impl TouchMouseMapper {
                 if distance(origin, centroid) > slop || (new_spread - landed).abs() > slop {
                     self.two_finger_tap = None;
                 }
+                // The iPhone's overlay zooms from its own strip: its two
+                // fingers only pan.
+                #[cfg(any(target_os = "ios", target_env = "ohos"))]
+                let may_pinch = !self.hud || crate::touch_hud::pinch_allowed();
+                #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
+                let may_pinch = true;
                 // Fingers this close together give no usable ratio. A window
                 // scale below 1 never shrinks the minimum.
                 let minimum = MIN_PINCH_SPREAD * scale.max(1.0);
@@ -628,7 +682,7 @@ impl TouchMouseMapper {
                 let usable = spread >= minimum && new_spread >= minimum && landed >= minimum;
                 let zooming =
                     zooming || (usable && (new_spread / landed - 1.0).abs() > PINCH_DEADBAND);
-                let scale = if zooming && usable {
+                let scale = if zooming && usable && may_pinch {
                     new_spread / spread
                 } else {
                     1.0
@@ -659,7 +713,7 @@ impl TouchMouseMapper {
         touch: &Touch,
         now: Instant,
         scale: f64,
-        android_match: bool,
+        native_match: bool,
     ) -> TouchSynthetics {
         if !self.finger_tracked(touch.id) {
             return none();
@@ -679,12 +733,18 @@ impl TouchMouseMapper {
                 let two_finger_tap = self.two_finger_tap.take();
                 self.gesture = Gesture::Done;
                 self.started = None;
+                // The second finger of a two-finger tap: the right click, at
+                // where the pair landed.
                 if touch.phase == TouchPhase::Ended
-                    && two_finger_tap
-                        .is_some_and(|landed| now.duration_since(landed) <= TWO_FINGER_TAP)
+                    && let Some((landed, centre)) = two_finger_tap
+                    && now.duration_since(landed) <= TWO_FINGER_TAP
                     && distance(touch.location, self.origin) <= tap_slop(scale)
                 {
-                    return Self::click_at(touch, MouseButton::Right);
+                    return [
+                        Some(Self::cursor_at(touch.device_id, centre)),
+                        Some(Self::mouse_input(touch, ElementState::Pressed, MouseButton::Right)),
+                        Some(Self::mouse_input(touch, ElementState::Released, MouseButton::Right)),
+                    ];
                 }
                 // A pan's remaining finger lifts without clicking, and a
                 // cancelled contact is not a click either.
@@ -696,7 +756,7 @@ impl TouchMouseMapper {
                 let still = distance(touch.location, self.origin) <= threshold;
                 // Android may coalesce a quick swipe into just down/up.
                 // No drag was started, so there is no button to release.
-                if android_match && !still {
+                if native_match && !still {
                     return none();
                 }
                 if held && still && self.hud {
@@ -1019,6 +1079,77 @@ mod tests {
         );
     }
 
+    /// The touch HUD's two-finger tap is the right click, at the pair's
+    /// centre; two fingers that move pan and click nothing.
+    #[test]
+    fn a_two_finger_tap_is_the_right_click() {
+        let mut mapper = TouchMouseMapper::new();
+        mapper.set_touch_hud(true);
+        let now = Instant::now();
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 1.0);
+        let _ = mapper.translate(&touch(2, TouchPhase::Started, 200.0, 100.0), now, true, 1.0);
+        let first = names(mapper.translate(&touch(1, TouchPhase::Ended, 100.0, 100.0), now, true, 1.0));
+        let second = mapper.translate(
+            &touch(2, TouchPhase::Ended, 200.0, 100.0),
+            now + Duration::from_millis(100),
+            true,
+            1.0,
+        );
+        assert!(first.is_empty(), "{first:?}");
+        assert!(matches!(
+            second.events[0],
+            Some(WindowEvent::CursorMoved { position, .. }) if position.x == 150.0 && position.y == 100.0
+        ));
+        assert_eq!(
+            names(second),
+            vec!["move".to_owned(), "Pressed Right".to_owned(), "Released Right".to_owned()]
+        );
+
+        // Moved together: a pan, no click.
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 1.0);
+        let _ = mapper.translate(&touch(2, TouchPhase::Started, 200.0, 100.0), now, true, 1.0);
+        let _ = mapper.translate(&touch(1, TouchPhase::Moved, 100.0, 100.0 + STEP), now, true, 1.0);
+        let _ = mapper.translate(&touch(2, TouchPhase::Moved, 200.0, 100.0 + STEP), now, true, 1.0);
+        let _ = mapper.translate(&touch(1, TouchPhase::Ended, 100.0, 100.0 + STEP), now, true, 1.0);
+        let lifted = names(mapper.translate(&touch(2, TouchPhase::Ended, 200.0, 100.0 + STEP), now, true, 1.0));
+        assert!(lifted.is_empty(), "{lifted:?}");
+
+        // Held too long: no click.
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 1.0);
+        let _ = mapper.translate(&touch(2, TouchPhase::Started, 200.0, 100.0), now, true, 1.0);
+        let late = now + TWO_FINGER_TAP + Duration::from_millis(50);
+        let _ = mapper.translate(&touch(1, TouchPhase::Ended, 100.0, 100.0), late, true, 1.0);
+        let lifted = names(mapper.translate(&touch(2, TouchPhase::Ended, 200.0, 100.0), late, true, 1.0));
+        assert!(lifted.is_empty(), "{lifted:?}");
+    }
+
+    /// On a tablet's sidebar a slide presses nothing (the press would buy
+    /// the cameo it starts on), and its lift does not click.
+    #[test]
+    fn a_slide_on_a_tablet_sidebar_presses_nothing() {
+        let mut mapper = TouchMouseMapper::new();
+        mapper.set_touch_hud(true);
+        mapper.set_drag_drops(true);
+        let now = Instant::now();
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 1100.0, 300.0), now, true, 1.0);
+
+        let moved = names(mapper.translate(
+            &touch(1, TouchPhase::Moved, 1100.0, 300.0 + STEP),
+            now,
+            true,
+            1.0,
+        ));
+        let lifted = names(mapper.translate(
+            &touch(1, TouchPhase::Ended, 1100.0, 300.0 + STEP),
+            now,
+            true,
+            1.0,
+        ));
+
+        assert_eq!(moved, vec!["move".to_owned()]);
+        assert!(lifted.is_empty(), "{lifted:?}");
+    }
+
     // --- two fingers -----------------------------------------------------
 
     #[test]
@@ -1271,6 +1402,37 @@ mod tests {
         ] {
             assert!(two_finger_steps(&steps).0.is_empty(), "{steps:?}");
         }
+    }
+
+    #[test]
+    fn a_hud_finger_left_from_a_pan_draws_no_box() {
+        let mut mapper = TouchMouseMapper::new();
+        mapper.set_touch_hud(true);
+        let now = Instant::now();
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 1.0);
+        let _ = mapper.translate(&touch(2, TouchPhase::Started, 200.0, 200.0), now, true, 1.0);
+        let _ = mapper.translate(&touch(2, TouchPhase::Moved, 260.0, 260.0), now, true, 1.0);
+        let later = now + Duration::from_millis(500);
+        let _ = mapper.translate(&touch(2, TouchPhase::Ended, 260.0, 260.0), later, true, 1.0);
+        // The hand keeps moving as it leaves the pan.
+        let moved = names(mapper.translate(&touch(1, TouchPhase::Moved, 180.0, 160.0), later, true, 1.0));
+        let lifted = names(mapper.translate(&touch(1, TouchPhase::Ended, 180.0, 160.0), later, true, 1.0));
+
+        assert!(!moved.iter().chain(&lifted).any(|name| name.contains("Left")), "{moved:?} {lifted:?}");
+    }
+
+    #[test]
+    fn a_hud_second_finger_cancels_the_box_without_a_release() {
+        let mut mapper = TouchMouseMapper::new();
+        mapper.set_touch_hud(true);
+        let now = Instant::now();
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 1.0);
+        let pressed = names(mapper.translate(&touch(1, TouchPhase::Moved, 160.0, 160.0), now, true, 1.0));
+        let second = mapper.translate(&touch(2, TouchPhase::Started, 300.0, 300.0), now, true, 1.0);
+
+        assert!(pressed.iter().any(|name| name.contains("Left")), "{pressed:?}");
+        assert!(second.cancel_drag);
+        assert!(!names(second).iter().any(|name| name.contains("Left")));
     }
 
     #[test]

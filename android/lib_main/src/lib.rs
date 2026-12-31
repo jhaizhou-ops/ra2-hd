@@ -956,6 +956,13 @@ pub extern "system" fn Java_org_vera20k_VeraActivity_nativeImportFinished(
     } else if let Some(path) = text.strip_prefix("ok:") {
         log::info!("asset import: copied into {path}; VERA.INI written");
         import_status::note(ImportEvent::Done);
+    } else if let Some(space) = text.strip_prefix("nospace:") {
+        log::error!("asset import: not enough space ({space})");
+        let mut numbers = space.split(':').map(|n| n.parse::<i64>().unwrap_or(0).max(0) as u64);
+        import_status::note(ImportEvent::NoSpace {
+            needed: numbers.next().unwrap_or(0),
+            free: numbers.next().unwrap_or(0),
+        });
     } else {
         let reason = text.strip_prefix("failed:").unwrap_or(&text).to_owned();
         log::error!("asset import: {reason}");
@@ -993,6 +1000,17 @@ pub extern "system" fn Java_org_vera20k_VeraActivity_nativeImportProgress(
 ) {
     use vera20k::util::import_status::{self, ImportEvent};
     import_status::note(ImportEvent::Progress(copied_bytes.max(0) as u64));
+}
+
+/// The bytes the picked ZIPs unpack to, before the first is written.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vera20k_VeraActivity_nativeImportTotal(
+    _env: jni::JNIEnv,
+    _activity: JObject,
+    total_bytes: jni::sys::jlong,
+) {
+    use vera20k::util::import_status::{self, ImportEvent};
+    import_status::note(ImportEvent::Sized(total_bytes.max(0) as u64));
 }
 
 /// The activity reports that its Wi-Fi network appeared, left or changed.
@@ -1036,6 +1054,11 @@ fn register_folder_picker_native() -> bool {
                 name: "nativeImportProgress".into(),
                 sig: "(J)V".into(),
                 fn_ptr: Java_org_vera20k_VeraActivity_nativeImportProgress as *mut std::ffi::c_void,
+            },
+            jni::NativeMethod {
+                name: "nativeImportTotal".into(),
+                sig: "(J)V".into(),
+                fn_ptr: Java_org_vera20k_VeraActivity_nativeImportTotal as *mut std::ffi::c_void,
             },
             jni::NativeMethod {
                 name: "nativeSelectImportedGame".into(),

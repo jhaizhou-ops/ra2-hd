@@ -30,6 +30,8 @@ pub enum Restart {
     /// The startup error card's Try Again: the app bundle or the AppImage
     /// looks for the game again, as this copy started.
     GameFolder,
+    /// The missing-game card imported the game files (the macOS app).
+    Import,
 }
 
 impl Restart {
@@ -45,7 +47,7 @@ impl Restart {
             Self::Edition { encrypted } => encrypted,
             // Startup error "Try Again" retries the same launcher-started launch
             // with all original switches intact once the game folder is located.
-            Self::GameFolder => true,
+            Self::GameFolder | Self::Import => true,
         }
     }
 }
@@ -54,8 +56,9 @@ impl Restart {
 /// `restart`: start the next one. A failure only goes to the log; the choice
 /// that asked for the restart is kept, and the next start by hand uses it.
 pub fn start_again(restart: Restart) {
-    // Android starts and ends an app by its own rules.
-    if cfg!(target_os = "android") {
+    // Android and iOS start and end an app by their own rules: the player
+    // opens it again.
+    if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) {
         return;
     }
     let started = std::env::current_exe().and_then(|executable| {
@@ -117,7 +120,7 @@ fn command(
             .into_iter()
             .filter(|arg| !arg.eq_ignore_ascii_case("-ra2"))
             .collect(),
-        Restart::GameFolder => args,
+        Restart::GameFolder | Restart::Import => args,
     };
     let mut command = match package {
         // The app bundle: a new copy, brought forward, while this one is
@@ -150,6 +153,19 @@ fn restart_args(mut args: Vec<OsString>, directory: Option<&std::path::Path>) ->
 #[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
+
+    /// After an import the next copy starts exactly as this one did.
+    #[test]
+    fn an_import_restart_keeps_every_argument() {
+        let args: Vec<OsString> = ["--mod", "Winter War", "-ra2"].map(Into::into).to_vec();
+        let bundle = "/Applications/Red Alert 2.app";
+        let next = command(Restart::Import, args, Some(bundle.into()), "/unused".into());
+        assert_eq!(next.get_program(), "/usr/bin/open");
+        assert_eq!(
+            next.get_args().collect::<Vec<_>>(),
+            ["-n", bundle, "--args", "--mod", "Winter War", "-ra2"]
+        );
+    }
 
     #[test]
     fn profile_selection_survives_a_changed_working_folder() {

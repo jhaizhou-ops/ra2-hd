@@ -78,7 +78,11 @@ fn picture_budget() {
     let browser = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32")
         && target_os == "unknown"
         && std::env::var_os("CARGO_FEATURE_WASM").is_some();
-    if browser || target_os == "android" || target_os == "horizon" {
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if browser
+        || matches!(target_os.as_str(), "android" | "ios" | "horizon")
+        || target_env == "ohos"
+    {
         println!("cargo::rustc-cfg=picture_budget");
     }
 }

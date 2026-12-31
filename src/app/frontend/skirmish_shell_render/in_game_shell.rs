@@ -902,9 +902,7 @@ pub fn render_shell_frame(
     let cursor_buffer = batch.create_instance_buffer(gpu, &cursor);
     let cursor_texture = match_presentation
         .shell_cursor()
-        .and_then(|c| c.get(crate::app::types::CursorId::Default))
-        .and_then(|s| s.frames.first())
-        .map(|f| &f.texture);
+        .and_then(|cursor| cursor.texture(gpu, batch, crate::app::types::CursorId::Default, 0));
     let source = renderer.shell_surface_presenter.source_render_view();
     let shell_surface = sidebar_frame.and(renderer.in_game_shell_surface.as_ref());
     let (color, depth) = match shell_surface {

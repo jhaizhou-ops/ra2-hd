@@ -14,7 +14,6 @@ use crate::util::content_crypt;
 use crate::util::ini_roots::{IniProfile, IniRootConfig};
 
 use super::lookup::archive_name_matches;
-use super::mounting::MASTER_ARCHIVES;
 use super::{AssetStore, MediaArchiveMode, ResolvedAssetFile, RoomIniSources};
 
 /// Original Red Alert 2 mode (`-ra2`) mounts only the base, non-md member of
@@ -53,14 +52,8 @@ pub(super) enum StartupArchivePolicy<'a> {
     FailFast,
 }
 
-/// Whether `dir` is a Yuri's Revenge install folder: it holds both master
-/// archives, however the install spells their case. A folder chooser checks
-/// this before any archive is opened.
-pub fn holds_master_archives(dir: &Path) -> bool {
-    MASTER_ARCHIVES
-        .iter()
-        .all(|name| crate::util::case_insensitive_path::find(dir, name).is_some())
-}
+/// Whether `dir` is a Yuri's Revenge install folder (both master archives).
+pub use crate::util::case_insensitive_path::holds_master_archives;
 
 /// Use the selected folder's authored loader settings when it has them.
 /// Otherwise recognize a classic RA2 folder by its files, or a launcher

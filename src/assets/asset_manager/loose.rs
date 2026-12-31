@@ -37,7 +37,12 @@ fn mapped_loose(path: &std::path::Path, len: u64) -> bool {
     let picture = path.extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("png") || extension.eq_ignore_ascii_case("webp")
     });
-    len >= MAPPED_LOOSE_BYTES || (cfg!(target_os = "android") && picture && len >= PAGE)
+    len >= MAPPED_LOOSE_BYTES || (cfg!(any(
+            target_os = "android",
+            target_os = "ios",
+            target_env = "ohos"
+        )) && picture
+            && len >= PAGE)
 }
 
 #[cfg_attr(any(test, feature = "test-support"), derive(Clone))]

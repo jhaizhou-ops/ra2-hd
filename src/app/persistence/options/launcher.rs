@@ -124,7 +124,7 @@ pub fn launcher_options_labels(
 
 /// Fill `dialog`'s Output Device list with the playback devices the system has
 /// now, `saved` being the pick it shows.
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(own_audio_output))]
 pub fn read_audio_outputs(dialog: &mut OptionsDialogState, saved: String) {
     use crate::ui::main_menu_dialogs::options::AudioOutputChoice;
     let (outputs, default) = crate::audio::output_health::list_outputs();
@@ -167,7 +167,7 @@ pub fn launcher_options_from_state(
     dialog.set_languages(crate::i18n::choices(), crate::i18n::selected_language());
     let copilots = crate::bot_files::list_wasm_files_in_dirs(copilots_dirs);
     dialog.set_copilots(copilots, options_profile.copilot().to_owned());
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(own_audio_output))]
     read_audio_outputs(&mut dialog, options_profile.audio_output().to_owned());
     let launch = platform.launch_window.size();
     dialog.set_launch_window_size((launch.width, launch.height));

@@ -11,12 +11,12 @@ use crate::ui::shell::menu_page;
 /// The main-menu dialog resource.
 pub const MAIN_MENU_DIALOG: DialogResourceId = DialogResourceId(0x00E2);
 
-/// Browser launchers select the edition outside the engine, and Android
-/// cannot restart itself through the desktop restart path.
-pub const HAS_EDITION_SWITCH: bool = !cfg!(any(
-    target_os = "android",
-    all(target_arch = "wasm32", target_os = "unknown")
-));
+/// Browser launchers select the edition outside the engine. iOS and Android
+/// cannot restart themselves through the desktop restart path: there the
+/// switch saves the edition and closes the app, and says so first
+/// (`main_menu_dialogs::edition_confirm`).
+pub const HAS_EDITION_SWITCH: bool =
+    !cfg!(all(target_arch = "wasm32", target_os = "unknown"));
 /// VERA-only id, outside the retail controls on this dialog.
 pub(super) const SWITCH_EDITION: u16 = 0x7FA0;
 

@@ -42,11 +42,12 @@ pub struct AtlasLayoutOptions<'a> {
     pub max_mip_levels: u32,
     /// GPU texture dimension limit (`max_texture_dimension_2d`).
     pub max_texture_dim: u32,
-    /// When true, prefer layouts fitting within `max_texture_dim / 2` (stepping
-    /// mip levels down, or to single-level if needed) so a 2x HD twin
-    /// (`RgbaTwin`) stays within the GPU texture limit. If even a single-level
-    /// atlas exceeds `max_texture_dim / 2`, fall back to full `max_texture_dim`
-    /// with mipmaps rather than losing both.
+    /// When true, prefer layouts fitting within `max_texture_dim` over the HD
+    /// twin's scale (`hd_terrain::TWIN_SCALE`), then `max_texture_dim / 2`
+    /// (stepping mip levels down, or to single-level if needed) so the twin
+    /// (`RgbaTwin`), or at least its 2x form, stays within the GPU texture
+    /// limit. If even a single-level atlas exceeds `max_texture_dim / 2`, fall
+    /// back to full `max_texture_dim` with mipmaps rather than losing both.
     pub preserve_hd_headroom: bool,
     /// Optional per-entry mask (`sizes.len()`) marking which entries receive
     /// mipmaps. When `Some`, mipped entries are block-aligned in an upper band
@@ -115,8 +116,13 @@ pub fn plan_atlas_layout(
         }
     }
 
-    if opts.preserve_hd_headroom {
-        let hd_limit = max_texture_dim / 2;
+    let twin_scales: &[u32] = match (opts.preserve_hd_headroom, super::hd_terrain::TWIN_SCALE) {
+        (false, _) => &[],
+        (true, 4) => &[4, 2],
+        (true, _) => &[2],
+    };
+    for &scale in twin_scales {
+        let hd_limit = max_texture_dim / scale;
         if hd_limit >= 1 {
             for mip_levels in (2..=effective_max_mip_levels).rev() {
                 if let Some(layout) =
@@ -128,7 +134,7 @@ pub fn plan_atlas_layout(
             if let Some(layout) = try_single_level_fit(sizes, opts.padding, hd_limit) {
                 if effective_max_mip_levels > 1 {
                     log::info!(
-                        "{}: keeping single-level layout ({}x{}) to preserve 2x HD twin headroom (<= {} px)",
+                        "{}: keeping single-level layout ({}x{}) to preserve {scale}x HD twin headroom (<= {} px)",
                         opts.log_label,
                         layout.width,
                         layout.height,

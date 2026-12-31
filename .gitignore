@@ -41,6 +41,9 @@ Thumbs.db
 !/src/i18n/vera20k.*.builtin-subtitles-*.txt
 !.github/release/macos/requirements.txt
 !.github/release/icon.png
+!/src/app/app_icon.png
+!/ios/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+!/android/vera-activity/src/main/res/mipmap-*/*.png
 !.github/release/logo.png
 !.github/release/macos/kirov.png
 !/src/app/vera_icon.png
@@ -130,13 +133,16 @@ tools/vendor-eval/
 /tools/telemetry-dashboard/node_modules/
 
 # --- Android (android/) ---
-# Only the two Rust crates and the README belong here; the Gradle project lives
-# in YuriPlanet/vera20k-shell. This also hides what local Android builds from an
-# older checkout left behind (jniLibs .so files, build/, the debug keystore).
-/android/*
-!/android/lib_main/
-!/android/lib_mappic/
-!/android/README.md
+# Upstream moved its Gradle project to a shell repository; this fork keeps its
+# own. Gradle output, the machine-local SDK path, the generated debug keystore,
+# and the native libraries cargo-ndk writes into jniLibs: generated, not committed.
+/android/.gradle/
+/android/.kotlin/
+/android/.android/
+/android/local.properties
+/android/**/build/
+/android/vera-activity/src/main/jniLibs/
+/android/app/src/main/jniLibs/
 
 # --- Desktop Launcher (integrations/launcher/) ---
 /integrations/launcher/node_modules/
@@ -146,3 +152,4 @@ tools/vendor-eval/
 /integrations/launcher/src-tauri/gen/
 !/integrations/launcher/public/assets/*.png
 !/integrations/launcher/src-tauri/icons/*.png
+/ohos/lib_main/patched/

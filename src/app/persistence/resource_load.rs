@@ -37,6 +37,11 @@ pub(crate) struct PreparedSavedGame {
     candidate: PreparedSavedResources,
     presentation: init::PresentationLoadAssets,
     terrain_grid: Option<TerrainGrid>,
+    /// HarmonyOS: the sprite atlas still drawing over several event-loop
+    /// passes, as a fresh load draws it; the system ends an app whose UI
+    /// thread one load holds 6 seconds.
+    #[cfg(target_env = "ohos")]
+    atlas_job: Option<init_helpers::PresentationAtlasJob>,
 }
 
 /// Move-only candidate before GPU allocation. Production and the connected
@@ -100,14 +105,36 @@ impl PreparedSavedGame {
         gpu: &crate::render::gpu::GpuContext,
         batch: &crate::render::batch::BatchRenderer,
         detail_level: u32,
+        yielding: bool,
     ) -> Result<Self, PreparedLoadError> {
         let bytes = view
             .repository
             .read(path)
             .map_err(PreparedLoadError::ReadFile)?;
         assets.prepare_saved_load(|assets| {
-            Self::prepare(&bytes, &view, assets, gpu, batch, detail_level)
+            Self::prepare(&bytes, &view, assets, gpu, batch, detail_level, yielding)
         })
+    }
+
+    /// HarmonyOS: whether the sprite atlas is still drawing.
+    #[cfg(target_env = "ohos")]
+    pub(crate) fn atlas_pending(&self) -> bool {
+        self.atlas_job.is_some()
+    }
+
+    /// HarmonyOS: one pass of the sprite atlas's drawing; true once it is done.
+    #[cfg(target_env = "ohos")]
+    pub(crate) fn poll_atlas(
+        &mut self,
+        gpu: &crate::render::gpu::GpuContext,
+        batch: &crate::render::batch::BatchRenderer,
+    ) -> anyhow::Result<bool> {
+        if let Some(job) = &mut self.atlas_job
+            && job.poll(gpu, batch, &mut self.presentation)?
+        {
+            self.atlas_job = None;
+        }
+        Ok(self.atlas_job.is_none())
     }
 
     fn prepare_resources(
@@ -209,6 +236,7 @@ impl PreparedSavedGame {
         gpu: &crate::render::gpu::GpuContext,
         batch: &crate::render::batch::BatchRenderer,
         detail_level: u32,
+        yielding: bool,
     ) -> Result<Self, PreparedLoadError> {
         let candidate = Self::prepare_resources(bytes, view, assets)?;
         let PreparedSavedResources {
@@ -236,7 +264,7 @@ impl PreparedSavedGame {
         let tile_atlas = candidate.terrain_atlas(assets, &terrain_grid, gpu, batch);
         #[cfg(target_os = "horizon")]
         let tile_atlas = None;
-        let manifest = init_helpers::build_presentation_manifest(
+        let manifest = init_helpers::prepare_presentation_manifest(
             &world.simulation,
             assets,
             gpu,
@@ -247,8 +275,26 @@ impl PreparedSavedGame {
             map.house_colors(),
             Some(&theater.unit_palette),
             Some(&theater.iso_palette),
-        )
-        .map_err(|error| PreparedLoadError::Resources(format!("{error:#}")))?;
+        );
+        #[cfg(target_env = "ohos")]
+        let (manifest, atlas_job) = if yielding {
+            let (manifest, job) = manifest
+                .start_loading(gpu, batch)
+                .map_err(|error| PreparedLoadError::Resources(format!("{error:#}")))?;
+            (manifest, Some(job))
+        } else {
+            let manifest = manifest
+                .finish(gpu, batch)
+                .map_err(|error| PreparedLoadError::Resources(format!("{error:#}")))?;
+            (manifest, None)
+        };
+        #[cfg(not(target_env = "ohos"))]
+        let manifest = {
+            let _ = yielding;
+            manifest
+                .finish(gpu, batch)
+                .map_err(|error| PreparedLoadError::Resources(format!("{error:#}")))?
+        };
         let overlays = crate::app::frontend::skirmish::build_overlay_presentation(
             terrain.has_high_bridge_tiles(),
             &world.map_restore.occupied_overlays,
@@ -294,6 +340,8 @@ impl PreparedSavedGame {
             candidate,
             presentation,
             terrain_grid: Some(terrain_grid),
+            #[cfg(target_env = "ohos")]
+            atlas_job,
         })
     }
 

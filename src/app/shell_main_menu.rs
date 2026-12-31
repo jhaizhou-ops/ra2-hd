@@ -144,7 +144,18 @@ pub fn shell_error_card(
             } else {
                 "VERA:GameFilesNotFound"
             });
+            // The macOS app's card names no path and no details: its data
+            // folder carries the engine's name, and the Import button below
+            // is the whole way on. The log keeps the details.
+            if crate::ui::asset_import::mac_app() && crate::ui::asset_import::available() {
+                return (title, tr("VERA:GameFilesNeededTextMac"));
+            }
+            // A phone has no config.toml to edit: its card points at the
+            // Import button below instead.
             let advice = match files.copy_game_to() {
+                _ if crate::ui::asset_import::available() => {
+                    tr_fill("VERA:GameFilesAdviceImport", &[("config", &config)])
+                }
                 Some(folder) => tr_fill(
                     "VERA:GameFilesAdviceCopy",
                     &[("own_folder", &folder.display()), ("config", &config)],
@@ -181,7 +192,7 @@ pub fn game_installation_label(game_files: Option<&std::path::Path>) -> String {
     game_files.map_or_else(
         || crate::i18n::tr("VERA:NoGameInstallation"),
         |path| {
-            if cfg!(target_os = "android")
+            if cfg!(any(target_os = "android", target_env = "ohos"))
                 && crate::util::config::android_unconfigured_asset_root()
                     .ok()
                     .as_deref()
@@ -775,7 +786,7 @@ pub fn select_options_category(
 
 /// Android Back on an Options category: Options slides back in on its main
 /// column with no row hovered.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[allow(clippy::too_many_arguments)]
 pub fn return_to_launcher_main(
     platform: &PlatformState,
@@ -1067,12 +1078,14 @@ pub fn handle_main_menu_typed_code_key(
     }
     #[cfg(any(
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-        target_os = "android"
+        target_os = "android",
+        target_os = "ios"
     ))]
     use crate::app::keyboard_shim::KeyEventExtModifierSupplement;
     #[cfg(not(any(
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-        target_os = "android"
+        target_os = "android",
+        target_os = "ios"
     )))]
     use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
@@ -1284,12 +1297,12 @@ pub fn invalidate_main_menu_movie_if_base_changed(
     }
 }
 
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(own_audio_output))]
 use crate::app::persistence::options::launcher::read_audio_outputs;
 
 /// Refresh the playback output device list once per second on open Options
 /// pages.
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(own_audio_output))]
 pub fn follow_audio_outputs(
     main_menu: &mut MainMenuOwner,
     menus: &mut crate::app::input::menus_state::MatchMenusState,

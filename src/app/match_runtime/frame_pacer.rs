@@ -22,6 +22,10 @@ pub const FRAME_BUCKET: std::time::Duration =
 /// 22 ms, the interval plus a pass, instead of every 16.
 pub const SERVICE_WAKE: std::time::Duration =
     std::time::Duration::from_millis(FRAME_BUCKET_MS / 2);
+/// Relaxed probe wake on Android while on a static menu or paused match so
+/// the event loop does not wake at 125 Hz when nothing is animating.
+pub const ANDROID_IDLE_WAKE: std::time::Duration =
+    std::time::Duration::from_millis(50);
 /// A refresh gap the pacer forgives, so a pass at 60 Hz still finds a
 /// one-bucket (GameSpeed 1, 60 FPS) frame on time.
 const CADENCE_SLACK_BUCKETS: u32 = 2;

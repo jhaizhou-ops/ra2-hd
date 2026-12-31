@@ -156,8 +156,10 @@ pub(super) fn anim_draw_pieces(
     if tiled {
         if let Some(entry) = entry {
             let frame_zero = tiled_anim_key(&input.key.type_id, 0);
+            // The SHP frame's own height, whatever picture draws it zoomed
+            // in (`render::hd_shp`).
             let default_height = atlas
-                .get(&frame_zero)
+                .native_entry(&frame_zero)
                 .map_or(0, |frame| frame.pixel_size[1] as i32);
             // Phobos `Tiled.Interval=` (`0x423654`): a positive pixel value
             // replaces the frame-0 bounds height used by the loop and by the

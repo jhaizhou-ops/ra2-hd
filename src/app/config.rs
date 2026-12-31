@@ -104,8 +104,13 @@ impl Config {
 
     /// Whether a match freezes while the window is not in front
     /// (`[VERA] PauseOnFocusLoss`, `WindowFocus`); off without a
-    /// config.
+    /// config. Always on a HarmonyOS phone or tablet, where a call or the
+    /// notification panel covers the game and takes its touches.
     pub fn pauses_on_focus_loss(&self) -> bool {
+        #[cfg(target_env = "ohos")]
+        if !crate::ohos_hud::desktop() {
+            return true;
+        }
         self.game_config
             .as_ref()
             .is_some_and(|config| config.gameplay.pause_on_focus_loss)

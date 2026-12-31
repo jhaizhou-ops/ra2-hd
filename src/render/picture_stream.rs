@@ -51,10 +51,19 @@ const NO_ROOM: u8 = 5;
 /// or tablet screen of about 4 million pixels shows a few pages' worth of
 /// frames at once, and its memory is shared with the whole app, so its pool
 /// is a quarter of the desktop's.
-#[cfg(not(any(target_os = "android", target_os = "horizon")))]
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "horizon",
+    target_env = "ohos"
+)))]
 const DEFAULT_BUDGET_MB: u64 = 1024;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const DEFAULT_BUDGET_MB: u64 = 256;
+/// Three pages on HarmonyOS, which marks an app past 3 GiB of process and GPU
+/// memory together for ending; a long match with the HD pack held 3.9 GiB.
+#[cfg(target_env = "ohos")]
+const DEFAULT_BUDGET_MB: u64 = 108;
 #[cfg(target_os = "horizon")]
 const DEFAULT_BUDGET_MB: u64 = 192;
 /// An HD page's side in texels (or the device's limit): about 36 MiB with
@@ -65,6 +74,9 @@ const PAGE_SIDE: u32 = 2048;
 /// Texel bytes of finished tiles uploaded a frame (level 0, mips, index
 /// plane and house layer together).
 const UPLOAD_BYTES_PER_FRAME: u64 = 16 << 20;
+/// The frames after a wanted one of the same file wanted with it
+/// ([`PictureStream::want`]): about a second of a build-up's stages.
+const LOOK_AHEAD_FRAMES: usize = 8;
 /// Decode workers, and the most file jobs sent and not finished.
 const WORKERS: usize = 2;
 const JOBS_IN_FLIGHT: usize = 2 * WORKERS;
@@ -396,9 +408,9 @@ impl PictureStream {
             return;
         }
         self.want(demand);
-        // A capture (`hd_switch::capture_zoom`) shows few frames: it waits
-        // for everything its frame drew.
-        let capture = super::hd_switch::capture_zoom().is_some();
+        // A capture (`hd_switch::capture`) steps the game faster than the
+        // workers decode: it waits for everything its frame drew.
+        let capture = super::hd_switch::capture();
         self.dispatch(capture);
         let budget = if capture {
             u64::MAX
@@ -430,21 +442,33 @@ impl PictureStream {
         self.summary();
     }
 
-    /// Want the slots the draws asked for, and with a whole file's slot
-    /// every other idle one of that file.
+    /// Want the slots the draws asked for, and with each the next
+    /// [`LOOK_AHEAD_FRAMES`] frames of its file, or every other idle one of
+    /// a whole file.
     fn want(&mut self, demand: Vec<u32>) {
         for &slot in &demand {
-            let file = &self.files[self.slots[slot as usize].file];
-            if !file.whole {
-                continue;
-            }
+            let wanted = &self.slots[slot as usize];
+            let file = &self.files[wanted.file];
+            // An animation shows each frame briefly (a build-up's stages, a
+            // walk cycle): a frame only wanted once drawn would draw at game
+            // pixels until its tile arrives, a frame later at best, so every
+            // frame would first show blurred. The frames that follow it are
+            // wanted with it, decoded in the same job.
+            // Made frames follow no animation: each is one tilt.
+            let ahead = match file.source {
+                FrameSource::File(_) => LOOK_AHEAD_FRAMES,
+                FrameSource::Made(_) => 0,
+            };
+            let next = wanted.frame + 1..=wanted.frame + ahead;
             let slots = &self.slots;
             self.wanted
                 .extend(file.slots.iter().copied().filter(|&other| {
-                    slots[other as usize]
-                        .state
-                        .compare_exchange(IDLE, WANTED, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
+                    let other_slot = &slots[other as usize];
+                    (file.whole || next.contains(&other_slot.frame))
+                        && other_slot
+                            .state
+                            .compare_exchange(IDLE, WANTED, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
                 }));
         }
         self.wanted.extend(demand);

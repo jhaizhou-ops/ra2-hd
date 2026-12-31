@@ -3070,6 +3070,12 @@ pub(crate) fn ensure_native_loading_atlas(
         } else if !presentation.background_name.is_empty() {
             log::warn!("Campaign loading screen unavailable; loading continues on a blank frame");
         }
+        // VERA: the player's own picture of the mission's background in a
+        // wide window, as a skirmish's country background has.
+        let atlas = atlas.map(|atlas| crate::render::loading_screen_chrome::LoadingScreenAtlas {
+            wide_picture: wide_loading_picture(renderer, assets, &presentation.background_name),
+            ..atlas
+        });
         loading.show_campaign_art(presentation, ares_text_rgb, names, atlas);
         return Ok(());
     }

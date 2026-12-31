@@ -13,7 +13,8 @@ use crate::app::input::menus_state::MatchMenusState;
 use crate::app::input::state::MatchInputState;
 #[cfg(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-    target_os = "android"
+    target_os = "android",
+    target_os = "ios"
 ))]
 use crate::app::keyboard_shim::KeyEventExtModifierSupplement;
 use crate::app::match_runtime::sim_host::SimHost;
@@ -35,7 +36,8 @@ use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 #[cfg(not(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-    target_os = "android"
+    target_os = "android",
+    target_os = "ios"
 )))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 

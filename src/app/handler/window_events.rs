@@ -16,7 +16,9 @@ impl App {
     ) {
         // Android may deliver a queued redraw after suspension. Keep focus and
         // input-release events flowing, but never render on a destroyed surface.
-        #[cfg(target_os = "android")]
+        // HarmonyOS's backend suspends the same way when the XComponent's
+        // surface goes.
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         if matches!(event, WindowEvent::RedrawRequested)
             && self
                 .state
@@ -141,7 +143,10 @@ impl App {
             Some(route_classic) => route_classic,
             None => return,
         };
-        #[cfg(not(any(target_os = "linux", target_os = "horizon")))]
+        #[cfg(not(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "horizon"
+        )))]
         if self.window_event_touch(
             event_loop,
             _id,
@@ -151,6 +156,12 @@ impl App {
             #[cfg(target_os = "android")]
             route_classic,
         ) {
+            return;
+        }
+        #[cfg(any(target_os = "ios", target_env = "ohos"))]
+        if let Some(state) = self.state.as_mut()
+            && crate::app::input::ime::ios::window_event(state, &event)
+        {
             return;
         }
         if self.window_event_loading_input(&event, from_touch) {
@@ -253,7 +264,10 @@ impl App {
         Some(route_classic)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "horizon")))]
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "horizon"
+    )))]
     fn window_event_touch(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -276,11 +290,11 @@ impl App {
             if state.persistence.pending_load.is_some() {
                 return true;
             }
-            // Android has no Escape key to offer, so a touch skips a playing
-            // movie the way Escape does on desktop. An external mouse or
-            // trackpad still does not: its clicks stay consumed and ignored
+            // Android and iOS have no Escape key to offer, so a touch skips a
+            // playing movie the way Escape does on desktop. An external mouse
+            // or trackpad still does not: its clicks stay consumed and ignored
             // while a movie plays, exactly as on every other platform.
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
             if matches!(touch.phase, winit::event::TouchPhase::Started)
                 && state.movie_player.is_playing()
             {
@@ -350,7 +364,10 @@ impl App {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "horizon")))]
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "horizon"
+    )))]
     fn window_event_touch_translate(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -364,7 +381,7 @@ impl App {
                 return;
             };
             #[cfg(any(
-                target_os = "android",
+                native_hud,
                 all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
             ))]
             if matches!(touch.phase, winit::event::TouchPhase::Started) {
@@ -377,6 +394,48 @@ impl App {
                     .input
                     .touch_mapper_mut()
                     .set_touch_hud(hud);
+                // On a phone one finger dragged on the battlefield draws
+                // the select box, as a mouse does; two fingers pan. Only
+                // the first finger decides, and only it may move the
+                // cursor: a later one would shift where a held drag ends.
+                #[cfg(native_hud)]
+                if crate::app::mobile_hud::PHONE_PLAY
+                    && state.match_state.input.touch_mapper().tracked_count() == 0
+                {
+                    let mut drops = false;
+                    // An aimed building or superweapon stays where it
+                    // is: the finger drags it from afar.
+                    let input = &state.match_state.input;
+                    let aim = input
+                        .targeting_mode()
+                        .is_some()
+                        .then_some((input.cursor_x(), input.cursor_y()));
+                    if hud {
+                        crate::app::state::set_cursor_from_window(
+                            &state.platform,
+                            &state.renderer,
+                            state.frontend.chrome.screen(),
+                            &mut state.match_state.input,
+                            touch.location.x as f32,
+                            touch.location.y as f32,
+                        );
+                        // The column's own parts take the drag: the radar,
+                        // and a tablet's whole original sidebar. A slide on
+                        // a tablet's sidebar would buy the cameo it starts
+                        // on; its radar still scrolls.
+                        let (on_column, on_radar) = touch_on_sidebar_column(state);
+                        drops =
+                            on_column && crate::app::mobile_hud::classic_sidebar() && !on_radar;
+                    }
+                    state
+                        .match_state
+                        .input
+                        .touch_mapper_mut()
+                        .set_drag_drops(drops);
+                    if let Some((x, y)) = aim {
+                        state.match_state.input.set_cursor_position(x, y);
+                    }
+                }
             }
             #[cfg(target_os = "android")]
             {
@@ -432,6 +491,15 @@ impl App {
             );
             // The pointer is the finger's until a real mouse moves again.
             state.match_state.input.set_cursor_from_touch(true);
+            if output.cancel_drag {
+                // A second finger took over a select box: drop the box and
+                // the left press without the release that would commit it.
+                let input = &mut state.match_state.input;
+                input.selection_state_mut().cancel_drag();
+                input.formation_line_mut().cancel();
+                input.cancel_minimap_press();
+                let _ = input.tactical_mouse_mut().end_left_press();
+            }
             output
         };
         #[cfg(target_os = "android")]
@@ -439,7 +507,7 @@ impl App {
             return;
         }
         #[cfg(any(
-            target_os = "android",
+            native_hud,
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         ))]
         let output = self.window_event_touch_aim(touch, output, in_game);
@@ -470,7 +538,7 @@ impl App {
             }
         }
         #[cfg(any(
-            target_os = "android",
+            native_hud,
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         ))]
         let (held, tapped) = (output.held, output.tapped);
@@ -479,7 +547,7 @@ impl App {
             self.dispatch_window_event(event_loop, _id, event);
         }
         #[cfg(any(
-            target_os = "android",
+            native_hud,
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         ))]
         self.window_event_touch_after_events(event_loop, _id, touch, held, tapped);
@@ -534,7 +602,7 @@ impl App {
     }
 
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     fn window_event_touch_aim(
@@ -569,7 +637,7 @@ impl App {
     }
 
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     fn window_event_touch_after_events(
@@ -584,11 +652,19 @@ impl App {
             && let Some(state) = self.state.as_mut()
         {
             if held {
-                let handled = {
+                // A long press on a tablet's original sidebar is the
+                // original's right click there, not a unit's card or
+                // the select box.
+                #[cfg(native_hud)]
+                let held_on_column = crate::app::mobile_hud::classic_sidebar()
+                    && touch_on_sidebar_column(state).0;
+                #[cfg(not(native_hud))]
+                let held_on_column = false;
+                let handled = !held_on_column && {
                     let frontend = state
                         .frontend
                         .presentation_view(state.match_state.session_mode());
-                    let ctx = crate::app::mobile_hud::MobileHudCtx {
+                    let mut ctx = crate::app::mobile_hud::MobileHudCtx {
                         platform: &state.platform,
                         config: &state.config,
                         renderer: &mut state.renderer,
@@ -601,9 +677,18 @@ impl App {
                         sfx_player: &mut state.audio.sfx_player,
                         settings: &state.settings,
                     };
-                    crate::app::mobile_hud::long_press(&ctx)
+                    crate::app::mobile_hud::long_press(&mut ctx)
                 };
-                if handled {
+                if held_on_column {
+                    let events = state
+                        .match_state
+                        .input
+                        .touch_mapper_mut()
+                        .begin_held_right(touch.device_id);
+                    for event in events.into_iter().flatten() {
+                        self.dispatch_window_event(event_loop, _id, event);
+                    }
+                } else if handled {
                     state.match_state.input.touch_mapper_mut().end_held();
                 } else {
                     let events = state
@@ -1499,6 +1584,23 @@ impl App {
                     &mut state.match_state.match_presentation,
                     occluded && !invisible_spawn,
                 );
+                // HarmonyOS may end an app in the background without asking it
+                // again: save the match now, and hold as little memory as can be.
+                #[cfg(target_env = "ohos")]
+                if occluded {
+                    crate::app::persistence::commands::autosave_before_background(
+                        &state.platform,
+                        &state.renderer,
+                        state.frontend.chrome.screen(),
+                        &mut state.match_state,
+                        &mut state.persistence,
+                        &state.settings,
+                        &state.audio,
+                        &state.diag,
+                        &state.process_assets,
+                    );
+                    crate::assets::mix_archive::mapped_pages::release();
+                }
             }
             _ => {}
         }

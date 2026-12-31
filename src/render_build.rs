@@ -32,6 +32,8 @@ fn main() {
     // client's build script emits the same cfg for its own readers.
     println!("cargo::rustc-check-cfg=cfg(picture_budget)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo sets target OS");
+    // HarmonyOS reports target_os "linux"; its env is "ohos".
+    let ohos = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("ohos");
     let browser = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32")
         && target_os == "unknown"
         && std::env::var_os("CARGO_FEATURE_WASM").is_some();
@@ -40,7 +42,12 @@ fn main() {
     if !browser && std::env::var_os("VERA20K_LANGUAGE_FOLDER").is_none() {
         println!("cargo::rustc-cfg=packed_fonts");
     }
-    if browser || target_os == "android" || target_os == "horizon" {
+    if browser
+        || target_os == "android"
+        || target_os == "ios"
+        || target_os == "horizon"
+        || ohos
+    {
         println!("cargo::rustc-cfg=picture_budget");
     }
 }

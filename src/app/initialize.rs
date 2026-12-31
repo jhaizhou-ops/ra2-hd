@@ -17,6 +17,11 @@ use super::{
 use super::{MusicPlayer, SfxPlayer};
 use crate::map::scenario_sources;
 
+/// Whether the start plays the EA logo movie and holds the retail splash
+/// before the main menu. Off in Red Alert 2 HD: they added about 18 s to
+/// every start.
+const PLAYS_LOGO_AND_SPLASH: bool = false;
+
 /// Where startup gets its window: winit's event loop for the game, or no
 /// window at all for a hidden run in an Android service.
 pub(super) enum WindowHost<'a> {
@@ -61,7 +66,18 @@ pub(super) struct InitializationJob {
     /// Set by the browser's GPU request future, which shares it by `Rc`.
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
     gpu_ready: Option<std::rc::Rc<std::cell::Cell<bool>>>,
+    /// Set by iOS's renderer worker as it ends.
+    #[cfg(target_os = "ios")]
+    renderers_ready: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
+
+/// What iOS's renderer worker hands back: the device it built on, and the
+/// renderers.
+#[cfg(target_os = "ios")]
+type BuiltRenderers = (
+    GpuContext,
+    Result<crate::app::renderer_state::PendingRendererParts>,
+);
 
 impl InitializationStep {
     /// Hidden captures keep their sealed, synchronous startup. Interactive
@@ -86,6 +102,56 @@ impl InitializationStep {
             resume_admitted: false,
             #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
             gpu_ready: None,
+            #[cfg(target_os = "ios")]
+            renderers_ready: None,
+        }))
+    }
+
+    /// Builds the renderers on a worker thread, with the startup cover up.
+    ///
+    /// The first launch after an install compiles every Metal shader, 12
+    /// seconds on an iPhone 17 Pro Max. iOS kills an app whose main thread has
+    /// not finished launching in 20, so that work never runs there.
+    #[cfg(target_os = "ios")]
+    fn pending_renderers(
+        window: super::state::PlatformWindow,
+        gpu: GpuContext,
+        resume: impl FnOnce(BuiltRenderers) -> Result<Self> + 'static,
+    ) -> Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// Reports the worker's end, a panic's too: joining it then tells.
+        struct Ended(Arc<AtomicBool>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        crate::ios::startup_cover(crate::ios::StartupCover::Waiting);
+        let ready = Arc::new(AtomicBool::new(false));
+        let ended = Ended(Arc::clone(&ready));
+        let worker = std::thread::Builder::new()
+            .name("renderers".to_owned())
+            .spawn(move || {
+                let _ended = ended;
+                let parts = crate::app::renderer_state::RendererParts::begin(&gpu).map(|mut parts| {
+                    parts.terrain_build.wait();
+                    parts
+                });
+                (gpu, parts)
+            })
+            .context("Could not start the renderer thread")?;
+        Ok(Self::Pending(InitializationJob {
+            window,
+            resume: Box::new(move || {
+                resume(
+                    worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("The renderer thread panicked"))?,
+                )
+            }),
+            deferred_window_events: Vec::new(),
+            resume_admitted: false,
+            renderers_ready: Some(ready),
         }))
     }
 }
@@ -136,7 +202,20 @@ impl InitializationJob {
         if self.gpu_ready.as_ref().is_some_and(|ready| !ready.get()) {
             return false;
         }
+        if self.awaits_worker() {
+            return false;
+        }
         self.resume_admitted
+    }
+
+    /// Whether the next slice waits for a worker thread, so the event loop can
+    /// sleep between looks instead of spinning.
+    pub(super) fn awaits_worker(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        if let Some(ready) = &self.renderers_ready {
+            return !ready.load(std::sync::atomic::Ordering::Acquire);
+        }
+        false
     }
 
     pub(super) fn defer_window_event(&mut self, event: winit::event::WindowEvent) {
@@ -636,22 +715,36 @@ impl App {
         let show_when_placed = cfg!(windows) && window_visible;
         let mut window_attrs: WindowAttributes = WindowAttributes::default()
             .with_title(title)
-            .with_inner_size(inner_size)
             .with_resizable(!capture)
             .with_fullscreen(fullscreen)
             .with_visible(window_visible && !show_when_placed)
             .with_active(window_visible);
+        // iOS's one window is the screen: winit takes a requested size as the
+        // view's frame, which then overhangs the landscape screen.
+        if !cfg!(target_os = "ios") {
+            window_attrs = window_attrs.with_inner_size(inner_size);
+        }
+        // A game owns the screen's edges: the home indicator fades out, and a
+        // swipe from an edge takes a second swipe to leave the app.
+        #[cfg(target_os = "ios")]
+        {
+            use winit::platform::ios::{ScreenEdge, WindowAttributesExtIOS};
+            window_attrs = window_attrs
+                .with_prefers_status_bar_hidden(true)
+                .with_prefers_home_indicator_hidden(true)
+                .with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL);
+        }
         // A player window shrinks no further than VERA's smallest offered
         // window size, 800x600. Internal retail 640x480 art remains available
         // to the startup shell and sealed capture paths.
-        if !capture {
+        if !capture && !cfg!(target_os = "ios") {
             window_attrs = window_attrs.with_min_inner_size(winit::dpi::LogicalSize::new(800, 600));
         }
         // The Wayland app ID and X11 class, which the AppImage's desktop entry
         // names (StartupWMClass), so docks show its icon for the window.
         // Unset, Wayland has none and X11 takes the name the program was
         // started by: an AppImage's own file name, version included.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             use winit::platform::wayland::WindowAttributesExtWayland as _;
             window_attrs = window_attrs.with_name("vera20k", "vera20k");
@@ -673,14 +766,7 @@ impl App {
         }
         // Capture windows stay hidden, so only a visible session shows the icon.
         let window_icon = window_visible
-            .then(|| {
-                super::window_icon::WindowIcon::chosen(
-                    options_profile.vera_icon(),
-                    game_config
-                        .as_ref()
-                        .map(|config| config.paths.ra2_dir.as_path()),
-                )
-            })
+            .then(super::window_icon::WindowIcon::ours)
             .flatten();
         if let Some(icon) = &window_icon {
             window_attrs = icon.apply(window_attrs);
@@ -698,7 +784,7 @@ impl App {
             Some(event_loop) => Some(Arc::new(event_loop.create_window(window_attrs)?)),
             None => None,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if let (Some(event_loop), Some(window)) = (host.event_loop(), &window) {
             use winit::platform::wayland::ActiveEventLoopExtWayland;
             // Deepin/treeland honors xdg-decoration's server-side mode request
@@ -728,6 +814,10 @@ impl App {
         // gamemd's WinMain builds WWMouse (`0x006BDF1C`), whose constructor hides
         // the cursor, before the startup splash; from the first frame after it,
         // `show_os_cursor_only_without_game_cursor` owns the cursor.
+        #[cfg(target_os = "ios")]
+        if let Some(window) = &window {
+            crate::ios::attach(window);
+        }
         if let Some(window) = &window {
             window.set_cursor_visible(false);
             #[cfg(target_os = "horizon")]
@@ -848,9 +938,12 @@ impl App {
                 window_height,
             )),
         };
-        let resume = move |gpu| {
+        #[cfg(target_os = "ios")]
+        let cover_window = platform_window.clone();
+        let resume = move |(gpu, parts): (GpuContext, Result<_>)| {
             Self::initialize_with_gpu(
                 gpu,
+                parts?,
                 platform_window,
                 game_config,
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -878,16 +971,28 @@ impl App {
         };
         #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
         {
-            InitializationStep::pending_gpu(pending.0, pending.1, resume)
+            InitializationStep::pending_gpu(pending.0, pending.1, move |gpu| {
+                let parts = crate::app::renderer_state::RendererParts::begin(&gpu);
+                resume((gpu, parts))
+            })
         }
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(target_os = "ios")]
         {
-            resume(gpu)
+            InitializationStep::pending_renderers(cover_window, gpu, resume)
+        }
+        #[cfg(not(any(
+            target_os = "ios",
+            all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+        )))]
+        {
+            let parts = crate::app::renderer_state::RendererParts::begin(&gpu);
+            resume((gpu, parts))
         }
     }
 
     fn initialize_with_gpu(
         gpu: GpuContext,
+        parts: crate::app::renderer_state::PendingRendererParts,
         window: super::state::PlatformWindow,
         game_config: Option<GameConfig>,
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -926,7 +1031,7 @@ impl App {
             window_ui,
             depth_view,
             shell_surface_presenter,
-        } = crate::app::renderer_state::RendererParts::begin(&gpu)?;
+        } = parts;
         let input_delay_ticks: u64 = game_config
             .as_ref()
             .map(|cfg| u64::from(cfg.gameplay.input_delay_ticks))
@@ -1115,7 +1220,12 @@ impl App {
         // The load then runs behind the black frame presented below.
         bit_font.set_noto(options_profile.font().uses_noto());
         let play_startup = process_movies && !options_profile.skip_intro();
-        let mut startup_splash = if play_startup {
+        // Red Alert 2 HD starts at the main menu without the EA logo movie
+        // (about 12 s) and the splash's 6-second hold (the user's call): the
+        // load runs behind the black frame, and the first-run intro still
+        // plays once.
+        let play_logo_and_splash = play_startup && PLAYS_LOGO_AND_SPLASH;
+        let mut startup_splash = if play_logo_and_splash {
             startup_asset_manager.as_ref().and_then(|assets| {
                 startup_splash::StartupSplashPresentation::build(
                     &gpu,
@@ -1146,7 +1256,7 @@ impl App {
             // the first splash must present through the same filter as the
             // frame loop that follows.
             gpu.set_color_vision_matrix(options_profile.color_vision_matrix());
-            let splash = startup_splash.as_mut().filter(|_| !play_startup);
+            let splash = startup_splash.as_mut().filter(|_| !play_logo_and_splash);
             #[cfg(target_os = "horizon")]
             let skip_black_clear = horizon_startup_progress.is_some() && splash.is_none();
             #[cfg(not(target_os = "horizon"))]
@@ -1539,6 +1649,8 @@ impl App {
                     strings,
                     shell_rules: crate::app::shell_rules::ShellRules::new(startup_rules),
                     audio: startup_audio_runtime,
+                    #[cfg(target_env = "ohos")]
+                    preparing_load: None,
                     persistence: crate::app::persistence::PersistenceState::new(
                         options_profile.save_compression(),
                     ),
@@ -1593,7 +1705,7 @@ impl App {
                 // starts the first-run intro once the splash hold ends.
                 if process_movies && *state.frontend.chrome.screen() == GameScreen::MainMenu {
                     state.startup.queue_intro(play_intro);
-                    if play_startup {
+                    if play_logo_and_splash {
                         Self::fullscreen_movie(
                             &mut state,
                             crate::app::shell_driver::MovieStep::Start(
@@ -1843,14 +1955,10 @@ fn prepare_shell_after_rules(
     let sizes = process_assets.shell_cursor_picture_sizes();
     let (software_cursor, ra2_shell_cursor) =
         match startup_asset_manager.as_ref().filter(|_| !map_picture) {
-            Some(assets) if crate::util::ra2_launch::enabled() => (
-                None,
-                build_ra2_shell_cursor(gpu, batch_renderer, assets, sizes),
-            ),
-            Some(assets) => (
-                build_software_cursor(gpu, batch_renderer, assets, sizes),
-                None,
-            ),
+            Some(assets) if crate::util::ra2_launch::enabled() => {
+                (None, build_ra2_shell_cursor(assets, sizes))
+            }
+            Some(assets) => (build_software_cursor(assets, sizes), None),
             None => (None, None),
         };
     PreparedShell {
@@ -1949,6 +2057,11 @@ impl DeferredStartup {
 /// `MPlayer_Defeated` on frame 1), while the single local slot is a
 /// non-playing observer (no base, no starting forces). The fixture path
 /// (count 0) keeps its no-bases, no-forces semantics unchanged.
+///
+/// `RA2_QUICKPLAY_AI=<n>` (1 to 7), without an AI-only count, makes it an
+/// ordinary skirmish instead: starting bases and forces, and `n` Easy AI
+/// opponents (Russia) at the map's next start positions, so a test run
+/// plays a match rather than ending at once with no contender.
 pub(crate) fn quickplay_launch_session(
     selected_map: String,
     modes: &[crate::skirmish_modes::SkirmishGameMode],
@@ -2018,6 +2131,34 @@ fn quickplay_launch_session_with_ai(
         );
         return Some(session);
     }
+    let opponents: u8 = std::env::var("RA2_QUICKPLAY_AI")
+        .ok()
+        .and_then(|count| count.trim().parse().ok())
+        .map_or(0, |count: u8| count.min(7));
+    let ai = (1..=opponents)
+        .map(|slot| crate::skirmish_launch::SkirmishAiSlot {
+            raw_slot_index: slot,
+            country: LaunchCountry::Russia,
+            country_random: false,
+            color_index: slot,
+            color_random: false,
+            start_position: LaunchStartPosition::Position(slot),
+            team: LaunchTeam::None,
+            difficulty: AiDifficulty::Easy,
+        })
+        .collect::<Vec<_>>();
+    let options = if ai.is_empty() {
+        SkirmishLaunchOptions {
+            // VERA developer shortcut: fixture maps carry their own objects.
+            // Both native starting-force gates must be off: UnitCount=0 alone
+            // still adds an MCV at each start and reveals an extra radar area.
+            bases: false,
+            unit_count: 0,
+            ..SkirmishLaunchOptions::default()
+        }
+    } else {
+        SkirmishLaunchOptions::default()
+    };
     Some(SkirmishLaunchSession::from_rows(
         SkirmishLaunchMode::from_game_mode(battle),
         Some(selected_map),
@@ -2041,15 +2182,8 @@ fn quickplay_launch_session_with_ai(
         0,
         // An empty AI house is still a contender: its automatic defeat would
         // award victory to the fixture owner and end the comparison session.
-        Vec::new(),
-        SkirmishLaunchOptions {
-            // VERA developer shortcut: fixture maps carry their own objects.
-            // Both native starting-force gates must be off: UnitCount=0 alone
-            // still adds an MCV at each start and reveals an extra radar area.
-            bases: false,
-            unit_count: 0,
-            ..SkirmishLaunchOptions::default()
-        },
+        ai,
+        options,
     ))
 }
 

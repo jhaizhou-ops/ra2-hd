@@ -1,4 +1,4 @@
-//! The picture budget of the browser and Android builds (the
+//! The picture budget of the browser, Android and iOS builds (the
 //! `picture_budget` cfg, build.rs): the sprite atlas's picture pages
 //! (`render::picture_atlas`, `render::picture_zoom`) within a fixed number of
 //! GPU bytes, however long the match runs. A phone's tab counts its WebGL
@@ -63,17 +63,31 @@ use {
 /// five or six pages, which the screen of a phone at one render pixel per
 /// CSS pixel draws from. Safari on iOS and iPadOS closes a tab near 1.5 GiB,
 /// and wasm and GPU memory share it.
-#[cfg(any(test, not(any(target_os = "android", target_os = "horizon"))))]
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "horizon",
+        target_env = "ohos",
+    ))
+))]
 const SMALL_BUDGET_MB: u64 = 160;
 /// On other phones and tablets: twice the pages, so a battle's many types
 /// and house colours stay on them.
-#[cfg(any(test, not(any(target_os = "android", target_os = "horizon"))))]
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios", target_os = "horizon"))))]
 const MOBILE_BUDGET_MB: u64 = 320;
 /// On a desktop browser, or a device that says it has 8 GiB or more
 /// (`navigator.deviceMemory` reports at most 8): the frames of a long
 /// match seldom leave their pages.
-#[cfg(any(test, not(target_os = "horizon")))]
+#[cfg(any(test, not(any(target_os = "horizon", target_env = "ohos"))))]
 const LARGE_BUDGET_MB: u64 = 512;
+/// What an Android, iOS or HarmonyOS app takes. HarmonyOS marks an app past
+/// 3 GiB of process and GPU memory together for ending.
+#[cfg(all(picture_budget, any(target_os = "android", target_os = "ios")))]
+const APP_BUDGET_MB: u64 = LARGE_BUDGET_MB;
+#[cfg(all(picture_budget, target_env = "ohos"))]
+const APP_BUDGET_MB: u64 = MOBILE_BUDGET_MB;
 /// A page's side in texels (game pixels): 24 MiB without a house layer,
 /// 34 MiB with one (mips and index plane included), so an eviction frees a
 /// small part of the budget. A larger frame draws nothing.
@@ -152,16 +166,16 @@ pub(super) fn budget_bytes() -> u64 {
     megabytes << 20
 }
 
-/// The budget in bytes on an Android app: a desktop browser's. The
+/// The budget in bytes on an Android or iOS app: a desktop browser's. The
 /// app has its own memory limit, larger than a tab's, and its GPU memory
 /// counts towards it, so the pictures of a long match stay within it
 /// instead of growing with every new type and house colour.
-#[cfg(all(picture_budget, target_os = "android"))]
+#[cfg(all(picture_budget, any(target_os = "android", target_os = "ios", target_env = "ohos")))]
 pub(super) fn budget_bytes() -> u64 {
     log::info!(
-        "Picture budget: {LARGE_BUDGET_MB} MiB of picture pages {PAGE_SIDE}x{PAGE_SIDE} texels (a phone app)"
+        "Picture budget: {APP_BUDGET_MB} MiB of picture pages {PAGE_SIDE}x{PAGE_SIDE} texels (a phone app)"
     );
-    LARGE_BUDGET_MB << 20
+    APP_BUDGET_MB << 20
 }
 
 /// The budget in bytes on Horizon (Nintendo Switch unified memory): GPU and CPU
@@ -178,7 +192,15 @@ pub(super) fn budget_bytes() -> u64 {
 /// Whether the browser with user agent `agent` and `touch_points` touch
 /// points runs on iOS or iPadOS, and whether it is a phone or tablet at all.
 /// iPadOS Safari names itself a Mac by default; a Mac has no touch points.
-#[cfg(any(test, not(any(target_os = "android", target_os = "horizon"))))]
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "horizon",
+        target_env = "ohos",
+    ))
+))]
 fn device_kind(agent: &str, touch_points: f64) -> (bool, bool) {
     let ios = ["iPhone", "iPad", "iPod"]
         .iter()
@@ -194,7 +216,15 @@ fn device_kind(agent: &str, touch_points: f64) -> (bool, bool) {
 /// 1.5 GiB, and reports no memory); 8 GiB or more, or a desktop browser,
 /// [`LARGE_BUDGET_MB`]; a phone or tablet that says 4 GiB or less
 /// [`SMALL_BUDGET_MB`]; any other [`MOBILE_BUDGET_MB`].
-#[cfg(any(test, not(any(target_os = "android", target_os = "horizon"))))]
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "horizon",
+        target_env = "ohos",
+    ))
+))]
 fn device_budget_mb(ios: bool, mobile: bool, memory: Option<f64>) -> (u64, &'static str) {
     if ios {
         (SMALL_BUDGET_MB, "an iPhone or iPad")

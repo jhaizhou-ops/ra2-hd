@@ -78,16 +78,20 @@ impl BeaconArt {
         sizes: crate::render::interface_picture::PictureSizes<'_>,
     ) -> Self {
         let file = |name: &str| side_mix_file(assets, side_index, sidebar, name);
-        let shape = |name| {
+        // The shape with the bytes it was read from.
+        let shape_file = |name| {
             use crate::render::shell_ui_style_assets::{decode_ui_shp, ui_art_candidates};
+            let decoded = |bytes| Some((bytes, decode_ui_shp(bytes).ok()?));
             if assets.mod_selected() {
                 ui_art_candidates(assets, name)
-                    .find_map(|asset| decode_ui_shp(asset.bytes).ok())
-                    .or_else(|| decode_ui_shp(file(name)?).ok())
+                    .find_map(|asset| decoded(asset.bytes))
+                    .or_else(|| decoded(file(name)?))
             } else {
-                ShpFile::from_bytes(file(name)?).ok()
+                let bytes = file(name)?;
+                Some((bytes, ShpFile::from_bytes(bytes).ok()?))
             }
         };
+        let shape = |name| shape_file(name).map(|(_, shp)| shp);
         let palettes: Vec<Palette> = unit_palette
             .map(|base| {
                 ramps
@@ -102,8 +106,22 @@ impl BeaconArt {
             let shape = shp.map(crate::render::interface_picture::ArtShape::of_shp);
             crate::render::interface_picture::find(name, shape, sizes, true, file)?.game_frames()
         };
-        let tactical_shape = shape("pbeacon.shp");
-        let tactical_picture = picture("pbeacon.shp", tactical_shape.as_ref());
+        let tactical_file = shape_file("pbeacon.shp");
+        let tactical_shape = tactical_file.as_ref().map(|(_, shp)| shp);
+        let tactical_picture = picture("pbeacon.shp", tactical_shape);
+        // VERA's HD art (`docs/en/hd-art.md`, "HD interface"): the pack's
+        // picture of the SHP, for while it is on; a mod's own picture stays.
+        let tactical_hd = tactical_file
+            .as_ref()
+            .filter(|_| tactical_picture.is_none())
+            .and_then(|(bytes, shp)| {
+                crate::render::interface_picture::find_in_pack(
+                    "pbeacon.shp",
+                    bytes,
+                    Some(crate::render::interface_picture::ArtShape::of_shp(shp)),
+                )
+            })
+            .and_then(|found| found.game_frames());
         let tactical = palettes
             .iter()
             .zip(ramps)
@@ -115,13 +133,25 @@ impl BeaconArt {
                     frames,
                     Some(ramp),
                 ),
-                None => CenteredShapeStrip::from_shp_on_device(
-                    device,
-                    queue,
-                    batch,
-                    tactical_shape.as_ref()?,
-                    palette,
-                ),
+                None => {
+                    let mut strip = CenteredShapeStrip::from_shp_on_device(
+                        device,
+                        queue,
+                        batch,
+                        tactical_shape?,
+                        palette,
+                    )?;
+                    strip.set_hd(tactical_hd.as_ref().and_then(|frames| {
+                        CenteredShapeStrip::from_picture_on_device(
+                            device,
+                            queue,
+                            batch,
+                            frames,
+                            Some(ramp),
+                        )
+                    }));
+                    Some(strip)
+                }
             })
             .collect();
         let convert = PaletteLight::color_scheme([1000; 3], 1000);

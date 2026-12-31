@@ -129,24 +129,32 @@ fn encode_composition(
         1.0,
         crate::render::batch::DepthAxis::NONE,
     );
-    let buffers: Vec<_> = draws
-        .iter()
-        .map(|draw| batch.create_instance_buffer(gpu, &draw.instances))
-        .collect();
-    let buffer_text = |text: &[ShellTextDraw]| -> Vec<_> {
-        text.iter()
-            .map(|draw| batch.create_instance_buffer(gpu, &draw.instances))
-            .collect()
+    let mut packed = Vec::with_capacity(
+        draws.iter().map(|d| d.instances.len()).sum::<usize>()
+            + text.iter().map(|t| t.instances.len()).sum::<usize>()
+            + popup.as_ref().map_or(0, |(draw, labels)| {
+                draw.instances.len() + labels.iter().map(|t| t.instances.len()).sum::<usize>()
+            })
+            + usize::from(cursor.is_some()),
+    );
+    let mut pack = |instances: &[SpriteInstance]| {
+        let start = packed.len() as u32;
+        packed.extend_from_slice(instances);
+        (start, instances.len() as u32)
     };
-    let text_buffers = buffer_text(text);
+    let draw_ranges: Vec<_> = draws.iter().map(|draw| pack(&draw.instances)).collect();
+    let text_ranges: Vec<_> = text.iter().map(|item| pack(&item.instances)).collect();
     let popup = popup.map(|(draw, labels)| {
-        let sprites = batch.create_instance_buffer(gpu, &draw.instances);
-        (draw.texture, sprites, labels, buffer_text(labels))
+        let sprites = pack(&draw.instances);
+        let label_ranges: Vec<_> = labels.iter().map(|item| pack(&item.instances)).collect();
+        (draw.texture, sprites, labels, label_ranges)
     });
-    let cursor_buffer = cursor.as_ref().and_then(|(_, instance)| {
-        batch.create_instance_buffer(gpu, std::slice::from_ref(instance))
-    });
+    let cursor_range = cursor
+        .as_ref()
+        .map(|(_, instance)| pack(std::slice::from_ref(instance)));
+    let shared_buffer = batch.upload_shell_instances(gpu, &packed);
     let color = renderer.shell_surface_presenter.source_render_view();
+    let has_cursor = cursor_range.is_some();
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -162,7 +170,11 @@ fn encode_composition(
             view: renderer.depth_target.surface_view(),
             depth_ops: Some(wgpu::Operations {
                 load: wgpu::LoadOp::Clear(1.0),
-                store: wgpu::StoreOp::Store,
+                store: if has_cursor {
+                    wgpu::StoreOp::Store
+                } else {
+                    wgpu::StoreOp::Discard
+                },
             }),
             stencil_ops: None,
         }),
@@ -170,70 +182,82 @@ fn encode_composition(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    for (draw, buffer) in draws.iter().zip(&buffers) {
-        if let Some((buffer, count)) = buffer.as_ref() {
-            batch.draw_chrome(&mut pass, draw.texture, buffer, *count, smooth_art);
+    if let Some(buffer) = shared_buffer.as_ref() {
+        for (draw, &(start, count)) in draws.iter().zip(&draw_ranges) {
+            if count > 0 {
+                batch.draw_chrome_range(&mut pass, draw.texture, buffer, start, count, smooth_art);
+            }
         }
-    }
-    crate::render::shell_text::draw_clipped(
-        &mut pass,
-        batch,
-        renderer.bit_font.atlas(),
-        text,
-        &text_buffers,
-        (gpu.config().width, gpu.config().height),
-    );
-    if let Some((texture, sprites, labels, buffers)) = &popup {
-        // Clipped text leaves the final label's scissor on the render pass.
-        let (w, h) = (gpu.config().width, gpu.config().height);
-        pass.set_scissor_rect(0, 0, w, h);
-        if let Some((buffer, count)) = sprites {
-            batch.draw_chrome(&mut pass, texture, buffer, *count, smooth_art);
-        }
-        crate::render::shell_text::draw_clipped(
+        crate::render::shell_text::draw_clipped_ranges(
             &mut pass,
             batch,
             renderer.bit_font.atlas(),
-            labels,
-            buffers,
-            (w, h),
+            text,
+            buffer,
+            &text_ranges,
+            (gpu.config().width, gpu.config().height),
         );
+        if let Some((texture, (start, count), labels, label_ranges)) = &popup {
+            // Clipped text leaves the final label's scissor on the render pass.
+            let (w, h) = (gpu.config().width, gpu.config().height);
+            pass.set_scissor_rect(0, 0, w, h);
+            if *count > 0 {
+                batch.draw_chrome_range(&mut pass, texture, buffer, *start, *count, smooth_art);
+            }
+            crate::render::shell_text::draw_clipped_ranges(
+                &mut pass,
+                batch,
+                renderer.bit_font.atlas(),
+                labels,
+                buffer,
+                label_ranges,
+                (w, h),
+            );
+        }
     }
     drop(pass);
     let presenter = &renderer.shell_surface_presenter;
-    presenter.stage_cursor_free_composition(
-        &renderer.retail_screenshot_frame_cache,
-        gpu.device(),
-        encoder,
-        (gpu.config().width, gpu.config().height),
-    );
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("Shell cursor after retained composition"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &color,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: renderer.depth_target.surface_view(),
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: wgpu::StoreOp::Store,
+    if let (Some((texture, _)), Some((start, count)), Some(buffer)) =
+        (cursor, cursor_range, shared_buffer.as_ref())
+    {
+        presenter.stage_cursor_free_composition(
+            &renderer.retail_screenshot_frame_cache,
+            gpu.device(),
+            encoder,
+            (gpu.config().width, gpu.config().height),
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Shell cursor after retained composition"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: renderer.depth_target.surface_view(),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
             }),
-            stencil_ops: None,
-        }),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    if let (Some((texture, _)), Some((buffer, count))) = (cursor, cursor_buffer.as_ref()) {
-        batch.draw_with_buffer_passthrough(&mut pass, texture, buffer, *count);
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        batch.draw_with_buffer_passthrough_range(&mut pass, texture, buffer, start, count);
+    } else {
+        // No software cursor writes over `source_texture`; stage in place with
+        // zero GPU copy and skip the empty cursor render pass.
+        presenter.stage_in_place_composition(
+            &renderer.retail_screenshot_frame_cache,
+            (gpu.config().width, gpu.config().height),
+        );
     }
-    drop(pass);
     match effects {
         Some(effects) => {
             presenter.encode_present_with_effects(gpu.queue(), encoder, destination, effects)

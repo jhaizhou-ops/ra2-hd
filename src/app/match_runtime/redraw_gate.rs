@@ -58,14 +58,38 @@ pub fn screen_picture_interval(
     draw_work: Duration,
     monitor_rate: impl FnOnce() -> Option<u32>,
 ) -> Duration {
-    if !profile.high_refresh_rate_in_battle() && !(profile.vsync() && scrolling) {
+    // HarmonyOS scrolls at the screen's rate as the desktops do: phones and
+    // tablets there run at 90 or 120 Hz, where a 62-a-second picture cannot
+    // meet every refresh and the map judders under the finger. Only while
+    // the view moves; the match's own clock is untouched. Android and iOS
+    // keep the fixed limit for power.
+    let scroll_high_refresh = !cfg!(any(target_os = "android", target_os = "ios")) && profile.vsync() && scrolling;
+    if !profile.high_refresh_rate_in_battle() && !scroll_high_refresh {
         return PICTURE_INTERVAL;
     }
     let Some(millihertz) = monitor_rate().filter(|rate| (30_000..=1_000_000).contains(rate)) else {
         return PICTURE_INTERVAL;
     };
     let refresh = Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz));
-    if draw_work > refresh / 2 {
+    // A HarmonyOS scroll: the display manager reports an adaptive panel's
+    // current rate (60 Hz at rest), not the 90 or 120 Hz the panel reaches,
+    // which winit's backend asks the system for. So the scroll draws for at
+    // least 120 Hz and lets the FIFO wait hold it to the panel's real rate.
+    // Drawing may take three quarters of a 90 Hz refresh: the match runs on
+    // the simulation thread, so the draws need not leave half the main
+    // thread free, and its tick rate was measured unchanged (63 a second).
+    let ohos_scroll = cfg!(target_env = "ohos") && scroll_high_refresh;
+    let refresh = if ohos_scroll {
+        refresh.min(Duration::from_nanos(1_000_000_000 / 120))
+    } else {
+        refresh
+    };
+    let budget = if ohos_scroll {
+        Duration::from_nanos(1_000_000_000 / 90) * 3 / 4
+    } else {
+        refresh / 2
+    };
+    if draw_work > budget {
         // FIFO already limits slow displays. A software-paced fallback must
         // also stay within the monitor's refresh rate.
         return if profile.vsync() {
@@ -87,6 +111,12 @@ pub fn screen_picture_interval(
 /// timers step every 30 ms (`ui::shell::slide::WAVE_TICK_MS`,
 /// `ui::shell::static_reveal::KIND1_TIMER_INTERVAL`), so every step still gets
 /// its draw.
+/// HarmonyOS keeps the 30 ms draw: each draw steps a menu's slide one tick
+/// at most (`ShellFrameWave::advance`), so a 66 ms draw played the slide at
+/// less than half its speed.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const MENU_INTERVAL: Duration = Duration::from_millis(66);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub const MENU_INTERVAL: Duration = Duration::from_millis(30);
 
 /// The wall clock a pass's picture is judged by. It is read once, before the
@@ -428,9 +458,20 @@ impl RedrawGate {
     /// [`SERVICE_WAKE`] late. One already due moves nothing: the pass that
     /// just ran did not admit it, and waking for it again would spin.
     pub fn probe_wake(&mut self, now: Instant, frame_due: Option<Instant>) -> Instant {
+        self.probe_wake_with_service(now, frame_due, SERVICE_WAKE)
+    }
+
+    /// [`Self::probe_wake`] with its own service interval in place of
+    /// [`SERVICE_WAKE`].
+    pub fn probe_wake_with_service(
+        &mut self,
+        now: Instant,
+        frame_due: Option<Instant>,
+        service_interval: Duration,
+    ) -> Instant {
         let mut service = match self.next_probe {
             Some(at) if at > now => at,
-            _ => *self.next_probe.insert(now + SERVICE_WAKE),
+            _ => *self.next_probe.insert(now + service_interval),
         };
         if let Some(due) = frame_due.filter(|due| *due > now && *due < service) {
             service = *self.next_probe.insert(due);

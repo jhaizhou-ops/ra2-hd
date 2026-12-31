@@ -207,16 +207,21 @@ pub fn bind_hd_twins(
 }
 
 /// Whether pack pictures are read at once on the render thread instead of
-/// by the readers: a capture (`hd_switch::capture_zoom`) shows one frame, so
-/// it reads all it needs before drawing it.
+/// by the readers: a capture (`hd_switch::capture`) steps the game faster
+/// than they read, so it reads all it needs before drawing it.
 pub fn read_at_once() -> bool {
-    super::hd_switch::capture_zoom().is_some()
+    super::hd_switch::capture()
 }
 
 /// An HD twin texture of `size` texels (level 0): encoded colour
-/// premultiplied by coverage, [`TWIN_LEVELS`] levels, zeroed (no coverage)
-/// until written with [`write_twin`].
-pub fn create_twin_texture(device: &wgpu::Device, label: &str, size: [u32; 2]) -> wgpu::Texture {
+/// premultiplied by coverage, `levels` levels (down to 1x: [`TWIN_LEVELS`] for
+/// a 2x twin), zeroed (no coverage) until written with [`write_twin`].
+pub fn create_twin_texture(
+    device: &wgpu::Device,
+    label: &str,
+    size: [u32; 2],
+    levels: u32,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         texture_binding_view_dimension: None,
         label: Some(label),
@@ -225,7 +230,7 @@ pub fn create_twin_texture(device: &wgpu::Device, label: &str, size: [u32; 2]) -
             height: size[1],
             depth_or_array_layers: 1,
         },
-        mip_level_count: TWIN_LEVELS,
+        mip_level_count: levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -234,9 +239,10 @@ pub fn create_twin_texture(device: &wgpu::Device, label: &str, size: [u32; 2]) -
     })
 }
 
-/// Write `texels` (premultiplied RGBA, `size` texels, both sides even) at
-/// `origin` (even) of a twin's level 0, and their 2x2 averages at half that
-/// on level 1, so the levels stay one picture.
+/// Write `texels` (premultiplied RGBA, `size` texels) at `origin` of a
+/// twin's level 0, and on each further level their 2x2 averages at half the
+/// last, so the levels stay one picture. `origin` and `size` are multiples of
+/// the level-0 scale (a twin of 2^n levels' worth).
 pub fn write_twin(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
@@ -249,33 +255,40 @@ pub fn write_twin(
         return;
     }
     super::atlas_growth::write_texels(queue, texture, origin, size, 4, texels);
-    write_level_one(queue, texture, origin, size, &half_level(texels, size));
+    let mut level = texels.to_vec();
+    let [mut w, mut h] = size;
+    for mip_level in 1..texture.mip_level_count() {
+        level = half_level(&level, [w, h]);
+        [w, h] = [w / 2, h / 2];
+        if w == 0 || h == 0 {
+            return;
+        }
+        write_level(queue, texture, mip_level, origin, [w, h], &level);
+    }
 }
 
-/// Write `half` at level 1 under the level-0 rectangle `origin`, `size`.
-fn write_level_one(
+/// Write `texels` (`size` texels) on `mip_level` of a twin, at level 0's
+/// `origin` scaled to that level.
+fn write_level(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
+    mip_level: u32,
     origin: [u32; 2],
-    [width, height]: [u32; 2],
-    half: &[u8],
+    [w, h]: [u32; 2],
+    texels: &[u8],
 ) {
-    let [w, h] = [width / 2, height / 2];
-    if w == 0 || h == 0 {
-        return;
-    }
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
-            mip_level: 1,
+            mip_level,
             origin: wgpu::Origin3d {
-                x: origin[0] / 2,
-                y: origin[1] / 2,
+                x: origin[0] >> mip_level,
+                y: origin[1] >> mip_level,
                 z: 0,
             },
             aspect: wgpu::TextureAspect::All,
         },
-        half,
+        texels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(w * 4),
@@ -291,7 +304,7 @@ fn write_level_one(
 
 /// The next level of premultiplied `texels` (`size` texels): each texel the
 /// rounded average of the 2x2 it covers.
-fn half_level(texels: &[u8], [width, height]: [u32; 2]) -> Vec<u8> {
+pub(crate) fn half_level(texels: &[u8], [width, height]: [u32; 2]) -> Vec<u8> {
     let [w, h] = [(width / 2) as usize, (height / 2) as usize];
     let row = width as usize * 4;
     let mut half = Vec::with_capacity(w * h * 4);
@@ -368,34 +381,62 @@ pub fn compose_shp_twin(
     texels
 }
 
+/// Which picture's alpha shapes an RGBA twin where its art is in
+/// ([`compose_rgba_twin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwinShape {
+    /// The 1x picture's coverage, scaled up: tiles, which meet their
+    /// neighbours on the cell lattice.
+    Native,
+    /// The art's own alpha: overlays and terrain objects, whose outline the
+    /// art draws finer than the 1x picture's whole pixels.
+    Art,
+}
+
 /// The twin texels of an RGBA picture: `native` (`size`, encoded RGBA whose
-/// alpha is its coverage) at twice its size, each 2x texel with its 1x
-/// pixel's coverage and the colour of `art` (twice `size`, encoded RGBA) where
-/// the art covers it, else the 1x colour, tinted with `debug` in debug
-/// (`debug_tint`); premultiplied.
+/// alpha is its coverage) at `scale` times its size, each texel with the
+/// colour of `art` (encoded RGBA, `scale` times `size` or a whole fraction of
+/// that, read nearest) where the art covers it, else the 1x colour, tinted
+/// with `debug` in debug (`debug_tint`); premultiplied. Its alpha is its 1x
+/// pixel's coverage, or with [`TwinShape::Art`] and art the art's alpha.
 pub fn compose_rgba_twin(
     native: &[u8],
     [width, height]: [u32; 2],
-    art: Option<&[u8]>,
+    scale: u32,
+    art: Option<(&[u8], u32)>,
+    shape: TwinShape,
     debug: [u8; 3],
 ) -> Vec<u8> {
-    let (w2, h2) = (2 * width as usize, 2 * height as usize);
-    let mut texels = vec![0u8; w2 * h2 * 4];
+    let scale = scale.max(1) as usize;
+    let (ws, hs) = (scale * width as usize, scale * height as usize);
+    let mut texels = vec![0u8; ws * hs * 4];
     if native.len() != width as usize * height as usize * 4 {
         return texels;
     }
-    let art = art.filter(|art| art.len() == w2 * h2 * 4);
-    for y in 0..h2 {
-        for x in 0..w2 {
-            let from = ((y / 2) * width as usize + x / 2) * 4;
-            let alpha = native[from + 3];
+    let art = art.and_then(|(art, art_scale)| {
+        let art_scale = art_scale as usize;
+        (art_scale > 0
+            && scale % art_scale == 0
+            && art.len() == art_scale * art_scale * width as usize * height as usize * 4)
+            .then_some((art, art_scale, scale / art_scale))
+    });
+    for y in 0..hs {
+        for x in 0..ws {
+            let from = ((y / scale) * width as usize + x / scale) * 4;
+            let at = (y * ws + x) * 4;
+            let art = art.map(|(art, art_scale, step)| {
+                (art, ((y / step) * art_scale * width as usize + x / step) * 4)
+            });
+            let alpha = match art {
+                Some((art, a)) if shape == TwinShape::Art => art[a + 3],
+                _ => native[from + 3],
+            };
             if alpha == 0 {
                 continue;
             }
-            let at = (y * w2 + x) * 4;
             let rgb = match art {
-                Some(art) if art[at + 3] >= 128 => {
-                    debug_tint([art[at], art[at + 1], art[at + 2]], debug)
+                Some((art, a)) if shape == TwinShape::Art || art[a + 3] >= 128 => {
+                    debug_tint([art[a], art[a + 1], art[a + 2]], debug)
                 }
                 _ => [native[from], native[from + 1], native[from + 2]],
             };
@@ -612,10 +653,11 @@ impl ShpHd {
                 if size[0] >= self.side || size[1] >= self.side {
                     self.frames.insert(hash, None);
                 } else {
+                    // The readers find the file (PNG or WebP twin), off this thread.
                     let path = self.dir.join(format!("{hash:016x}.png"));
                     let art_size = size.map(|side| side * 2);
                     if at_once {
-                        let art = super::hd_loader::read_picture(&path, art_size);
+                        let art = super::hd_loader::read_picture(&path, &[art_size]);
                         self.waiting.insert(hash, (size, indices));
                         self.finish(device, queue, batch, pages, palette_rows, hash, art);
                     } else {
@@ -623,7 +665,7 @@ impl ShpHd {
                             .loader
                             .get_or_insert_with(|| HdLoader::new("HD art reader"));
                         if loader.in_flight() < MAX_IN_FLIGHT {
-                            loader.request(hash, path, art_size);
+                            loader.request(hash, path, &[art_size]);
                             self.waiting.insert(hash, (size, indices));
                         }
                         continue;
@@ -753,7 +795,7 @@ impl ShpHd {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        let twin = create_twin_texture(device, "HD art twin", [self.side * 2; 2])
+        let twin = create_twin_texture(device, "HD art twin", [self.side * 2; 2], TWIN_LEVELS)
             .create_view(&Default::default());
         let atlas_page = pages.len();
         pages.push(BatchTexture {
@@ -763,6 +805,7 @@ impl ShpHd {
             width: self.side,
             height: self.side,
             own_cover: false,
+            hd: None,
         });
         log::info!(
             "HD art page {} (sprite atlas page {atlas_page}, {}x{})",

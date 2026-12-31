@@ -27,6 +27,10 @@ use rayon::prelude::*;
 /// `work` over every item, results in item order. Threads take the items a
 /// few at a time, so slower cores (efficiency cores, a busy host) take fewer.
 /// A worker's panic resumes on the caller.
+/// On Android big.LITTLE SoCs, waking Rayon workers for small batches burns
+/// more power in futex/spin overhead than serial execution on the caller.
+const ANDROID_SERIAL_THRESHOLD: usize = 256;
+
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     map_with(items, (), |(), item| work(item))
 }
@@ -108,6 +112,47 @@ fn run_in_order_then<T: Sync, A: Send, W: Send>(
     (in_index_order(first, item_count), tail)
 }
 
+/// [`map`] for a few long items, such as decoding picture files. On
+/// HarmonyOS the game runs on the UI thread, which the system ends past 6
+/// seconds held, so these items spread over scoped threads instead of
+/// running one by one below [`map`]'s threshold; elsewhere this is [`map`].
+pub fn map_wide<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    #[cfg(target_env = "ohos")]
+    {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .clamp(1, 6)
+            .min(items.len());
+        if threads > 1 {
+            let next = AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<R>>> =
+                items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                let take = || loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else { break };
+                    let result = work(item);
+                    *slots[index].lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(result);
+                };
+                for _ in 1..threads {
+                    scope.spawn(take);
+                }
+                take();
+            });
+            return slots
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .expect("every item was taken")
+                })
+                .collect();
+        }
+    }
+    map(items, work)
+}
+
 /// [`map`] that starts the items in slice order, each on the next free
 /// thread, and [`filter_map_indices`] below `len`, as one body of work
 /// answered as each would answer alone: every thread starts on the items
@@ -161,6 +206,10 @@ pub fn map_with<T: Sync, S: Clone + Send, R: Send>(
     init: S,
     work: impl Fn(&mut S, &T) -> R + Sync,
 ) -> Vec<R> {
+    if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) && items.len() < ANDROID_SERIAL_THRESHOLD {
+        let mut scratch = init;
+        return items.iter().map(|item| work(&mut scratch, item)).collect();
+    }
     if caller_takes() {
         return collect(
             items.len(),
@@ -208,6 +257,11 @@ pub fn map_indices_with_worker_init<S, R: Send>(
 /// `pick`'s answers for the indices below `len` it answers, in ascending
 /// index order.
 pub fn filter_map_indices<R: Send>(len: usize, pick: impl Fn(usize) -> Option<R> + Sync) -> Vec<R> {
+    if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos"))
+        && len < ANDROID_SERIAL_THRESHOLD
+    {
+        return (0..len).filter_map(&pick).collect();
+    }
     if caller_takes() {
         return collect(len, (), || (), |(), (), index| pick(index));
     }
@@ -229,6 +283,12 @@ fn chunks<'a, T: Send>(items: &'a mut [T]) -> impl Fn(usize) -> &'a mut [T] + Sy
 
 /// `work` on every item in place.
 pub fn for_each_mut<T: Send>(items: &mut [T], work: impl Fn(&mut T) + Sync) {
+    if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos"))
+        && items.len() < ANDROID_SERIAL_THRESHOLD
+    {
+        items.iter_mut().for_each(&work);
+        return;
+    }
     if items.is_empty() {
         return;
     }
@@ -252,6 +312,9 @@ pub fn for_each_mut<T: Send>(items: &mut [T], work: impl Fn(&mut T) + Sync) {
 
 /// Whether `test` holds for any index below `len`.
 pub fn any_index(len: usize, test: impl Fn(usize) -> bool + Sync) -> bool {
+    if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) && len < ANDROID_SERIAL_THRESHOLD {
+        return (0..len).any(&test);
+    }
     if !caller_takes() {
         return (0..len).into_par_iter().any(&test);
     }
@@ -337,9 +400,14 @@ pub fn pool_threads() -> usize {
 /// names the worker.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn worker_pool() -> rayon::ThreadPoolBuilder {
-    rayon::ThreadPoolBuilder::new()
+    let builder = rayon::ThreadPoolBuilder::new()
         .stack_size(crate::util::GAME_STACK_BYTES)
-        .thread_name(|index| format!("worker {index}"))
+        .thread_name(|index| format!("worker {index}"));
+    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
+    let builder = builder
+        .num_threads(3)
+        .start_handler(|_| crate::util::thread_priority::raise_calling_thread());
+    builder
 }
 
 /// Start the global pool from [`worker_pool`], before anything uses it. A
@@ -414,10 +482,11 @@ impl Takes {
 
     /// These takes, then `len` more indices a few at a time.
     fn then_chunked(self, len: usize) -> Self {
+        let min_step = if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) { 32 } else { 1 };
         Self {
             len: self.len + len,
             singles: self.len,
-            step: (len / ((rayon::current_num_threads() + 1) * 16)).max(1),
+            step: (len / ((rayon::current_num_threads() + 1) * 16)).max(min_step),
         }
     }
 

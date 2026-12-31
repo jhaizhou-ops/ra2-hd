@@ -1078,6 +1078,15 @@ fn in_game_regions(
             &|| dynamic_tip_text(cursor, || strings.text(label)),
         ));
     }
+    // A finger's last spot on the battlefield is no hover: the touch HUD
+    // leaves no name or terrain tip behind where a pan or a tap lifted.
+    #[cfg(any(
+        native_hud,
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+    ))]
+    if crate::app::mobile_hud::active() && match_state.input.cursor_from_touch() {
+        return regions;
+    }
     // Tactical viewport registers last as the battlefield fallback.
     regions.push(region(
         ID_TACTICAL_TIP,

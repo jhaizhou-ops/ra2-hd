@@ -61,7 +61,12 @@ impl Devices {
             screens
                 .push(json!({"id":id,"fullscreen":fullscreen,"width":w,"height":h,"zooms":sizes}));
         }
+        #[cfg_attr(
+            own_audio_output,
+            expect(unused_mut, reason = "HarmonyOS plays on the system's output only")
+        )]
         let mut outputs = vec![(String::new(), tr("VERA:AudioOutputSystemDefault"))];
+        #[cfg(not(own_audio_output))]
         outputs.extend(
             crate::audio::output_health::list_outputs()
                 .0

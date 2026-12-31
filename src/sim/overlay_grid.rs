@@ -1210,6 +1210,12 @@ impl OverlayGrid {
         self.width
     }
 
+    /// Monotonic revision of overlay cells, bumped on any mutation or changed sync.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.cells.revision()
+    }
+
     #[inline]
     pub fn height(&self) -> u16 {
         self.height

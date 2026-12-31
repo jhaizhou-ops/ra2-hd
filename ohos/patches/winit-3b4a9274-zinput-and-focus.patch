@@ -1,0 +1,172 @@
+--- a/src/platform_impl/ohos/mod.rs
++++ b/src/platform_impl/ohos/mod.rs
+@@ -52,6 +52,7 @@
+ mod keycodes;
+ mod main_wake;
+ mod monitor;
++mod native_cursor;
+ pub mod plugins;
+ mod resize_settle;
+ #[allow(dead_code)]
+@@ -547,24 +548,17 @@
+                         event_handler,
+                     );
+                 },
++                // The edits are the app's own: a deletion reaches them as the key
++                // it stands for, as the Enter below does.
+                 ImeEvent::BackspaceEvent(count) | ImeEvent::DeleteForwardEvent(count) => {
+-                    let count = (*count).max(0) as usize;
+-                    let (before, after) = if matches!(data, ImeEvent::BackspaceEvent(_)) {
+-                        (count, 0)
++                    let key = if matches!(data, ImeEvent::BackspaceEvent(_)) {
++                        Keycode::Del
+                     } else {
+-                        (0, count)
++                        Keycode::ForwardDel
+                     };
+-                    self.window_target
+-                        .p
+-                        .shared
+-                        .lock()
+-                        .ime_edits
+-                        .push(ImeEdit::DeleteSurrounding { before, after });
+-                    self.emit_window_event(
+-                        self.current_window,
+-                        event::WindowEvent::Ime(Ime::Enabled),
+-                        event_handler,
+-                    );
++                    for _ in 0..(*count).max(0) {
++                        self.emit_synthetic_key(key, event_handler);
++                    }
+                 },
+                 ImeEvent::PreviewTextEvent { text, .. } => {
+                     self.window_target.p.shared.lock().ime_preedit_active = !text.is_empty();
+@@ -685,8 +679,13 @@
+         F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop) + ?Sized,
+     {
+         match event {
++            // The view's focus, not the window's: a text field over the view takes
++            // it while the app stays in front. The window's own events say when
++            // the app leaves.
+             ArkUiInputEvent::FocusChanged(focused) => {
+-                self.update_focus(*focused, event_handler);
++                if *focused {
++                    self.update_focus(true, event_handler);
++                }
+             },
+             ArkUiInputEvent::Pointer(pointer) => {
+                 self.input.last_pointer = Some(*pointer);
+@@ -2956,6 +2955,13 @@
+                     Cursor::Icon(icon) => client.set_cursor_icon(id, cursor::style(icon)).await,
+                     Cursor::Custom(custom) => {
+                         let image = &custom.inner.0;
++                        let window = shared.lock().real_window_id;
++                        if let Some(window) = window {
++                            match native_cursor::set(window, image) {
++                                Ok(()) => return Ok(()),
++                                Err((call, code)) => warn!("OHOS cursor: {call} returned {code}"),
++                            }
++                        }
+                         client
+                             .set_custom_cursor(plugins::window::CustomCursorRequest {
+                                 window_id: id,
+--- /dev/null
++++ b/src/platform_impl/ohos/native_cursor.rs
+@@ -0,0 +1,97 @@
++//! A window's image cursor through the NDK (`oh_input_manager.h`, API 22).
++//!
++//! The ArkTS bridge takes the picture as an array of numbers, one N-API call
++//! and three checks a byte on the UI thread. An animated cursor so held the
++//! thread most of the time.
++
++use std::ffi::c_void;
++use std::ptr;
++
++use crate::cursor::CursorImage;
++
++const PIXEL_FORMAT_RGBA_8888: i32 = 3;
++const PIXELMAP_ALPHA_TYPE_UNPREMULTIPLIED: i32 = 3;
++
++#[link(name = "pixelmap")]
++extern "C" {
++    fn OH_PixelmapInitializationOptions_Create(options: *mut *mut c_void) -> i32;
++    fn OH_PixelmapInitializationOptions_SetWidth(options: *mut c_void, width: u32) -> i32;
++    fn OH_PixelmapInitializationOptions_SetHeight(options: *mut c_void, height: u32) -> i32;
++    fn OH_PixelmapInitializationOptions_SetPixelFormat(options: *mut c_void, format: i32) -> i32;
++    fn OH_PixelmapInitializationOptions_SetSrcPixelFormat(options: *mut c_void, format: i32)
++        -> i32;
++    fn OH_PixelmapInitializationOptions_SetAlphaType(options: *mut c_void, alpha: i32) -> i32;
++    fn OH_PixelmapInitializationOptions_Release(options: *mut c_void) -> i32;
++    fn OH_PixelmapNative_CreatePixelmap(
++        data: *mut u8,
++        length: usize,
++        options: *mut c_void,
++        pixelmap: *mut *mut c_void,
++    ) -> i32;
++    fn OH_PixelmapNative_Release(pixelmap: *mut c_void) -> i32;
++}
++
++#[link(name = "ohinput")]
++extern "C" {
++    fn OH_Input_CustomCursor_Create(pixelmap: *mut c_void, x: i32, y: i32) -> *mut c_void;
++    fn OH_Input_CustomCursor_Destroy(cursor: *mut *mut c_void);
++    fn OH_Input_CursorConfig_Create(follow_system: bool) -> *mut c_void;
++    fn OH_Input_CursorConfig_Destroy(config: *mut *mut c_void);
++    fn OH_Input_SetCustomCursor(window: i32, cursor: *mut c_void, config: *mut c_void) -> i32;
++}
++
++/// Puts `image` on system window `window`. The error is the call that failed
++/// and its result.
++pub(super) fn set(window: i32, image: &CursorImage) -> Result<(), (&'static str, i32)> {
++    let mut rgba = image.rgba.clone();
++    // SAFETY: the NDK's documented order. Every handle is checked before use
++    // and released once; `rgba` outlives the pixel map made from it.
++    unsafe {
++        let mut options = ptr::null_mut();
++        let result = OH_PixelmapInitializationOptions_Create(&mut options);
++        if result != 0 || options.is_null() {
++            return Err(("pixel map options", result));
++        }
++        OH_PixelmapInitializationOptions_SetWidth(options, image.width.into());
++        OH_PixelmapInitializationOptions_SetHeight(options, image.height.into());
++        OH_PixelmapInitializationOptions_SetPixelFormat(options, PIXEL_FORMAT_RGBA_8888);
++        OH_PixelmapInitializationOptions_SetSrcPixelFormat(options, PIXEL_FORMAT_RGBA_8888);
++        OH_PixelmapInitializationOptions_SetAlphaType(
++            options,
++            PIXELMAP_ALPHA_TYPE_UNPREMULTIPLIED,
++        );
++        let mut pixelmap = ptr::null_mut();
++        let result = OH_PixelmapNative_CreatePixelmap(
++            rgba.as_mut_ptr(),
++            rgba.len(),
++            options,
++            &mut pixelmap,
++        );
++        OH_PixelmapInitializationOptions_Release(options);
++        if result != 0 || pixelmap.is_null() {
++            return Err(("pixel map", result));
++        }
++        let mut cursor = OH_Input_CustomCursor_Create(
++            pixelmap,
++            image.hotspot_x.into(),
++            image.hotspot_y.into(),
++        );
++        let mut config = OH_Input_CursorConfig_Create(false);
++        let result = if cursor.is_null() || config.is_null() {
++            Err(("custom cursor", -1))
++        } else {
++            match OH_Input_SetCustomCursor(window, cursor, config) {
++                0 => Ok(()),
++                error => Err(("OH_Input_SetCustomCursor", error)),
++            }
++        };
++        if !config.is_null() {
++            OH_Input_CursorConfig_Destroy(&mut config);
++        }
++        if !cursor.is_null() {
++            OH_Input_CustomCursor_Destroy(&mut cursor);
++        }
++        OH_PixelmapNative_Release(pixelmap);
++        result
++    }
++}

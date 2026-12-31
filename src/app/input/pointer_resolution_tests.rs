@@ -69,6 +69,22 @@ fn ordinary_motion_and_frontend_coordinates_keep_their_window_mapping() {
 }
 
 #[test]
+fn a_match_entered_from_a_menu_reads_the_still_pointer_in_its_own_pixels() {
+    let zoom = ZoomGeometry::new(1600, 1200, 200, FrameShape::Window);
+    let mut loaded = input();
+    loaded.set_cursor_from_window((1400.0, 300.0), None, false);
+    loaded.sync_cursor_space(Some(zoom));
+    assert_eq!((loaded.cursor_x(), loaded.cursor_y()), (700.0, 150.0));
+
+    // A launch that placed the cursor in the frame's pixels keeps its place.
+    let mut launched = input();
+    launched.set_cursor_from_window((1400.0, 300.0), None, false);
+    launched.set_cursor_position(400.0, 300.0);
+    launched.sync_cursor_space(Some(zoom));
+    assert_eq!((launched.cursor_x(), launched.cursor_y()), (400.0, 300.0));
+}
+
+#[test]
 fn a_released_cursor_keeps_absolute_mapping_in_letterbox_bars() {
     let zoom = ZoomGeometry::new(1600, 900, 100, FrameShape::Original);
     let mut input = input();

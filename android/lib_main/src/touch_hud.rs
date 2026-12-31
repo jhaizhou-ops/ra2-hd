@@ -27,12 +27,25 @@ pub(crate) fn install() -> bool {
         let installed = registered
             .and_then(|()| env.call_method(activity, "installTouchHud", "()V", &[]))
             .is_ok();
+        if installed {
+            touch_hud::set_haptic(haptic);
+        }
         if !installed {
             let _ = env.exception_clear();
         }
         installed
     })
     .unwrap_or(false)
+}
+
+/// A long press took hold on the battlefield: the overlay's short buzz
+/// (`VeraActivity.hudHaptic`).
+fn haptic() {
+    super::with_activity(|env, activity| {
+        if env.call_method(activity, "hudHaptic", "()V", &[]).is_err() {
+            let _ = env.exception_clear();
+        }
+    });
 }
 
 fn method(name: &str, sig: &str, fn_ptr: *mut std::ffi::c_void) -> NativeMethod {

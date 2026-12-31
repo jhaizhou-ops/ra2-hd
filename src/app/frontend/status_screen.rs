@@ -45,6 +45,7 @@ fn action_label(action: Action, strings: &Strings) -> Cow<'_, str> {
         Action::CancelImport => return crate::i18n::tr("VERA:Cancel").into(),
         Action::OpenGameFolder => return crate::i18n::tr("VERA:OpenGameFolder").into(),
         Action::TryAgain => return crate::i18n::tr("VERA:TryAgain").into(),
+        Action::RestartAfterImport => return crate::i18n::tr("VERA:ModRestart").into(),
         // The game's own labels, on the in-game cards.
         Action::Resume => ("GUI:ResumeMission", "Resume Mission"),
         Action::Abort => ("GUI:AbortMission", "Abort Mission"),
@@ -84,7 +85,7 @@ impl Buttons {
         use crate::ui::asset_import::ImportStep;
         match startup.asset_import().step() {
             ImportStep::Closed
-                if crate::ui::asset_import::AVAILABLE && process_assets.manager().is_none() =>
+                if crate::ui::asset_import::available() && process_assets.manager().is_none() =>
             {
                 Self(&[Action::ImportAssets, Action::Quit])
             }
@@ -93,13 +94,33 @@ impl Buttons {
                 Self(&[Action::TryAgain, Action::OpenGameFolder, Action::Quit])
             }
             ImportStep::Closed => Self::QUIT,
-            ImportStep::Choose | ImportStep::Failed(_) => Self(&[
-                Action::Choose(Pick::Folder),
-                Action::Choose(Pick::Zip),
-                Action::CancelImport,
-            ]),
+            // The downloaded pack first; an installed game's folder after it.
+            ImportStep::Choose | ImportStep::Failed(_) if crate::ui::asset_import::mac_app() => {
+                Self(&[
+                    Action::Choose(Pick::Zip),
+                    Action::Choose(Pick::Folder),
+                    Action::CancelImport,
+                ])
+            }
+            ImportStep::Choose | ImportStep::Failed(_) if crate::ui::asset_import::FOLDER_PICK => {
+                Self(&[
+                    Action::Choose(Pick::Folder),
+                    Action::Choose(Pick::Zip),
+                    Action::CancelImport,
+                ])
+            }
+            ImportStep::Choose | ImportStep::Failed(_) => {
+                Self(&[Action::Choose(Pick::Zip), Action::CancelImport])
+            }
             ImportStep::Copying { .. } => Self(&[Action::CancelImport]),
             ImportStep::Cancelling => Self::NONE,
+            // HarmonyOS restarts itself on a phone or tablet too
+            // (`ohos_hud::restart`), where iOS can only ask the player to.
+            ImportStep::Done
+                if crate::ui::asset_import::mac_app() || cfg!(target_env = "ohos") =>
+            {
+                Self(&[Action::RestartAfterImport])
+            }
             ImportStep::Done => Self::QUIT,
         }
     }
@@ -130,9 +151,11 @@ pub fn apply_import_events(asset_import: &mut AssetImport) {
     for event in crate::util::import_status::drain() {
         match event {
             ImportEvent::Started => asset_import.start_copy(None),
+            ImportEvent::Sized(total) => asset_import.size_copy(total),
             ImportEvent::Progress(bytes) => asset_import.advance_copy(bytes),
             ImportEvent::Done => asset_import.finish_copy(),
             ImportEvent::Failed(reason) => asset_import.fail(reason),
+            ImportEvent::NoSpace { needed, free } => asset_import.fail_for_space(needed, free),
             ImportEvent::Cancelled => asset_import.close(),
         }
     }
@@ -147,8 +170,6 @@ const FRAME_BLACK: [f32; 3] = [0.0, 0.0, 0.0];
 /// red lines do not read as a single thick band.
 const RULE_DIM_RED: [f32; 3] = [0.62, 0.0, 0.0];
 const TEXT_YELLOW: [f32; 3] = [1.0, 1.0, 0.0];
-/// The build stamp is furniture; it stays dimmer than the message.
-const TEXT_DIM: [f32; 3] = [0.62, 0.62, 0.0];
 
 /// Depth of the card's solid shapes and of the type above them.
 const GLOW_DEPTH: f32 = 0.3;
@@ -408,7 +429,6 @@ pub fn render(
     input: &MatchInputState,
     strings: &Strings,
     startup: &mut Startup,
-    build_stamp: &str,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     title: &str,
@@ -478,8 +498,6 @@ pub fn render(
     let heading = CardType::new(layout.title_cap, gap_for(layout.title_cap));
     let body = CardType::new(layout.body_cap, gap_for(layout.body_cap));
     let small = CardType::new(layout.small_cap, gap_for(layout.small_cap));
-    let stamp_cap = (layout.small_cap * 0.9).max(7.0);
-    let stamp = CardType::new(stamp_cap, gap_for(stamp_cap));
 
     let text = {
         let font = &renderer.bit_font;
@@ -613,16 +631,6 @@ pub fn render(
             });
         }
 
-        // Build stamp at the bottom right, clear of the frame.
-        let width = stamp.text_width(font, build_stamp);
-        stamp.push_text(
-            font,
-            &mut text,
-            build_stamp,
-            layout.width as f32 - layout.pad as f32 - width,
-            layout.height as f32 - layout.margin as f32 - (12.0 * layout.scale),
-            TEXT_DIM,
-        );
         text
     };
 
@@ -663,18 +671,31 @@ mod tests {
         apply_import_events(dialog);
         assert_eq!(
             dialog.body("/old-install", "/settings"),
-            crate::i18n::tr("VERA:ImportCopied")
+            crate::i18n::tr(if crate::ui::asset_import::mac_app() {
+                "VERA:ImportCopiedMac"
+            } else {
+                "VERA:ImportCopied"
+            })
         );
         let actions = shell_error_buttons(&startup, &assets).actions();
-        assert_eq!(actions, [Action::Quit]);
+        assert_eq!(
+            actions,
+            [if crate::ui::asset_import::mac_app() {
+                Action::RestartAfterImport
+            } else {
+                Action::Quit
+            }]
+        );
         for (width, height) in [(640, 480), (2340, 1080)] {
             let layout = CardLayout::new(width, height);
             let rect = layout.button_rects(1)[0];
             let (x, y) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
             let mut card = CardUi::default();
             sync_card(&mut card, &actions, &layout, (x, y));
-            assert_eq!(card.input(InputEvent::Key(Key::Escape)), [Action::Quit]);
-            assert_eq!(card.input(InputEvent::Key(Key::Enter)), [Action::Quit]);
+            if actions == [Action::Quit] {
+                assert_eq!(card.input(InputEvent::Key(Key::Escape)), [Action::Quit]);
+            }
+            assert_eq!(card.input(InputEvent::Key(Key::Enter)), actions);
             let button = vera20k_gui::MouseButton::Left;
             assert!(
                 card.input(InputEvent::PointerDown { x, y, button })
@@ -682,7 +703,7 @@ mod tests {
             );
             assert_eq!(
                 card.input(InputEvent::PointerUp { x, y, button }),
-                [Action::Quit]
+                actions
             );
         }
     }
@@ -709,7 +730,7 @@ mod tests {
     fn a_card_without_the_game_offers_the_own_game_folder_and_a_fresh_start() {
         use crate::app::startup::{StartupFiles, StartupProblem};
         use crate::assets::asset_manager::MediaArchiveMode;
-        if crate::ui::asset_import::AVAILABLE {
+        if crate::ui::asset_import::available() {
             // Android imports the game instead.
             return;
         }

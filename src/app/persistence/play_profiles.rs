@@ -264,7 +264,7 @@ pub fn available_profiles(
 /// Use the same profile for the menu preview and the actual menu.
 pub fn profile_menu_plan(profile: &PlayProfile) -> MenuPlan {
     let mut plan = MenuPlan::resolve(&profile.visible);
-    if cfg!(target_os = "android") {
+    if cfg!(native_hud) {
         plan.surface_element(UiElement::Options(OptionsControlKey::ExtensionsPage));
     }
     plan
@@ -3916,8 +3916,8 @@ mod tests {
         let mut options = options_with_profiles();
         let mut skirmish = SessionOptions::default();
 
-        // Basic keeps touch controls available on Android.
-        let expected_clean = if cfg!(target_os = "android") {
+        // Basic keeps touch controls available on the touch HUD's platforms.
+        let expected_clean = if cfg!(native_hud) {
             MenuPlan::simple().with_element(UiElement::Options(OptionsControlKey::ExtensionsPage))
         } else {
             MenuPlan::simple()

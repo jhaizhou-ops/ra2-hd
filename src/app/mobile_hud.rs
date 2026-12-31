@@ -1,13 +1,17 @@
-//! The touch HUD shared by the browser page and the Android activity: what the
-//! overlay shows, and its buttons applied through the input owners the
-//! sidebar, the command bar and the keys already use.
+//! The touch HUD shared by the browser page, the Android activity and the
+//! iOS app: what the overlay shows, and its buttons applied through the input
+//! owners the sidebar, the command bar and the keys already use.
 //!
 //! While an overlay plays the match uses [`layout`]: the sidebar floats on
 //! the left with only its radar, there is no command bar, and the
-//! battlefield takes the whole screen. The overlay draws the money, power,
-//! superweapons, build lists, selection, teams and orders itself. The page
-//! decides when the browser's plays; Android's plays each battle that begins
-//! with the Options page's Touch Controls box on (`[VERA] TouchControls=`).
+//! battlefield takes the whole screen; the overlay draws the money, power,
+//! superweapons, build lists, selection, teams and orders itself. On iOS
+//! and Android ([`PHONE_PLAY`]) the original sidebar floats down the right
+//! edge instead, translucent, with the money, power, build lists and
+//! superweapons; the overlay keeps the teams, the selection's orders and the
+//! aim's keys. The page decides when the browser's plays;
+//! Android's plays each battle that begins with the Options page's Touch
+//! Controls box on (`[VERA] TouchControls=`).
 
 use serde_json::{Value, json};
 
@@ -88,16 +92,27 @@ const DESIGN_W: f64 = crate::app::presentation::sidebar_surface::TOUCH_HUD_DESIG
 const DESIGN_H: f64 = crate::app::presentation::sidebar_surface::TOUCH_HUD_DESIGN_H;
 const DESIGN_SCALE: (f64, f64) = crate::app::presentation::sidebar_surface::TOUCH_HUD_DESIGN_SCALE;
 
-/// The sidebar's size (frame pixels per 100 sidebar pixels) that draws the
-/// radar as large as the overlay around it, on a frame `frame_width` wide:
-/// the overlay's scale times its radar width, in the window's pixels, over
-/// the frame's zoom. `None` while the HUD is off.
-pub(crate) fn sidebar_percent(
-    platform: &crate::app::PlatformState,
-    frame_width: u32,
-) -> Option<u32> {
-    crate::app::presentation::sidebar_surface::touch_hud_sidebar_percent(platform, frame_width)
-}
+/// The layout a phone plays under: the side's original interface with its
+/// sidebar floating over the battlefield against the right edge, and no
+/// command bar (the overlay has the orders).
+const CLASSIC_LAYOUT: &str = "\
+[Layouts]
+Default=TouchPad
+
+[TouchPad.Screen]
+Parts=Field,Side
+
+[TouchPad.Side]
+Float=yes
+";
+
+/// Whether a phone or tablet plays (`touch_hud::PHONE_PLAY`), and whether the
+/// overlay plays the side's original sidebar (`touch_hud::classic_sidebar`).
+/// They live with the bridge so the input layer below reads them too.
+pub use crate::touch_hud::{PHONE_PLAY, classic_sidebar};
+
+/// Whether the overlay plays the side's original sidebar.
+const PLAYS_CLASSIC: bool = PHONE_PLAY;
 
 /// The bottom of the touch HUD's dock in frame pixels: the timer lines stack
 /// from the battlefield's bottom right and would otherwise sit under the dock
@@ -137,6 +152,10 @@ pub(crate) fn layout(
     if !active() {
         return None;
     }
+    if PLAYS_CLASSIC {
+        let ini = crate::rules::ini_parser::IniFile::from_bytes(CLASSIC_LAYOUT.as_bytes()).ok()?;
+        return Some(crate::ui::match_layout::MatchLayoutFile::from_ini(&ini));
+    }
     // The messages' box in screen pixels: the overlay's at its scale.
     let window = platform.window.inner_size();
     let dpr = platform.window.scale_factor().max(0.5);
@@ -162,6 +181,7 @@ struct Published {
 enum OrderLock {
     AttackMove,
     ForceFire,
+    ForceMove,
 }
 
 /// An aimed-mode touch captured by the radar aperture until release.
@@ -193,11 +213,22 @@ struct Hud {
     leave: Option<LeaveRequest>,
     /// A building or a superweapon was being aimed at the last tick.
     aiming: bool,
+    /// While aiming on a phone, the finger dragging the aim: where it landed in
+    /// the frame and where the aim was then. The aim moves as far as the
+    /// finger, never jumping under it.
+    aim_drag: Option<([f32; 2], [f32; 2])>,
+    /// A long press that took hold off a tablet's original sidebar, found
+    /// while [`step_next_command`] looked for one on it: [`finish_tick`]
+    /// answers it.
+    held_at: Option<winit::dpi::PhysicalPosition<f64>>,
+    /// A command was applied since the frame loop last asked
+    /// ([`take_noted_input`]): the next picture may change.
+    noted_input: bool,
     /// The touch that began on the radar during aiming and still owns its
     /// gesture; cleared on its end, focus loss, or leaving aiming.
     aim_radar_touch: Option<AimRadarTouch>,
     /// The placing building's SHP bounds, by type and theater; read once.
-    #[cfg(target_os = "android")]
+    #[cfg(native_hud)]
     placement_bounds: std::collections::HashMap<(String, String, String), Option<[i32; 4]>>,
 }
 
@@ -227,12 +258,22 @@ pub fn cancel_aim_radar_touch() {
     hud(|hud| hud.aim_radar_touch = None);
 }
 
+/// Whether an overlay command was applied since the last call: the frame
+/// loop tells the redraw gate (`redraw_gate::note_input`), as a window event
+/// does.
+pub fn take_noted_input() -> bool {
+    hud(|hud| std::mem::take(&mut hud.noted_input))
+}
+
 /// Higher-layer dispatch emitted by a touch HUD button press for the
 /// `Layer::Entry` frame loop to apply via `in_game_dispatch`.
 pub enum HudDispatch {
     Sidebar(SidebarAction),
     CommandBar(usize),
     Hotkey(HotkeyCommand),
+    /// The touch HUD's team key: team `slot` becomes `ids` (none clears it),
+    /// as Ctrl and the digit make it of the selection.
+    AssignTeam { slot: usize, ids: Vec<u64> },
     CombatSelect { kind: Option<String> },
 }
 
@@ -270,16 +311,24 @@ pub fn step_next_command(ctx: &mut MobileHudCtx<'_>) -> Option<HudStep> {
                     return Some(step);
                 }
             }
-            #[cfg(target_os = "android")]
+            #[cfg(native_hud)]
             Ok(_) if !gestures(ctx.frontend.screen, ctx.match_state.flags.menu_open) => {}
             Ok(command) if !command_allowed_for_viewer(&command, replay, watching) => {}
             Ok(command) => {
+                hud(|hud| hud.noted_input = true);
                 if let Some(step) = apply(ctx, command) {
                     return Some(step);
                 }
             }
             Err(error) => log::warn!("Touch HUD: bad command {line}: {error}"),
         }
+    }
+    // A long press resting on a tablet's original sidebar is the original's
+    // right click there (a cameo's hold or cancel).
+    if in_game
+        && (!cfg!(native_hud) || gestures(ctx.frontend.screen, ctx.match_state.flags.menu_open))
+    {
+        return held_on_column_click(ctx);
     }
     None
 }
@@ -309,9 +358,7 @@ pub fn finish_tick(ctx: &mut MobileHudCtx<'_>) -> bool {
     if in_game {
         draw_pictures(ctx.process_assets, ctx.match_state.sim_runtime);
         if tactical_gestures_allowed(ctx) {
-            if !cfg!(target_os = "android")
-                || gestures(ctx.frontend.screen, ctx.match_state.flags.menu_open)
-            {
+            if !cfg!(native_hud) || gestures(ctx.frontend.screen, ctx.match_state.flags.menu_open) {
                 begin_held_box_press = poll_long_press(ctx);
             }
             keep_modes(ctx);
@@ -320,6 +367,7 @@ pub fn finish_tick(ctx: &mut MobileHudCtx<'_>) -> bool {
                 hud.info = None;
                 hud.lock = None;
                 hud.aim_radar_touch = None;
+                hud.held_at = None;
             });
         }
     } else {
@@ -334,18 +382,19 @@ pub fn finish_tick(ctx: &mut MobileHudCtx<'_>) -> bool {
     // Only Android's overlay moves its keys with `aimAt`; the browser page
     // keeps the usual rate.
     let publish_every =
-        if cfg!(target_os = "android") && ctx.match_state.input.targeting_mode().is_some() {
+        if cfg!(native_hud) && ctx.match_state.input.targeting_mode().is_some() {
             AIM_PUBLISH_EVERY_MS
         } else {
             PUBLISH_EVERY_MS
         };
     let due = PUBLISHED.with(|published| {
         let mut published = published.borrow_mut();
-        #[cfg(target_os = "android")]
+        #[cfg(native_hud)]
         if !in_game && published.in_game == Some(true) {
             crate::touch_hud::clear_match_pictures();
         }
-        let due = published.in_game != Some(in_game) || now - published.at_ms >= publish_every;
+        let due = published.in_game != Some(in_game)
+            || (in_game && now - published.at_ms >= publish_every);
         if due {
             *published = Published {
                 at_ms: now,
@@ -446,10 +495,27 @@ fn apply(ctx: &mut MobileHudCtx<'_>, command: Command) -> Option<HudStep> {
                 },
             )));
         }
-        Command::Order { order, lock } => {
+        #[cfg(any(target_os = "ios", target_env = "ohos"))]
+        Command::Order {
+            order, at: Some(at), ..
+        } => return order_at(ctx, &order, at),
+        #[cfg(any(target_os = "ios", target_env = "ohos"))]
+        Command::Zoom { to } if to.is_finite() => crate::app::input::camera::ease_zoom_to_centre(
+            ctx.platform,
+            ctx.renderer,
+            ctx.frontend.screen,
+            ctx.match_state.input,
+            ctx.match_state.match_presentation.sidebar_layout_spec(),
+            ctx.settings,
+            to,
+        ),
+        #[cfg(any(target_os = "ios", target_env = "ohos"))]
+        Command::Zoom { .. } => {}
+        Command::Order { order, lock, .. } => {
             let wanted = match order.as_str() {
                 "attackMove" => Some(OrderLock::AttackMove),
                 "forceFire" => Some(OrderLock::ForceFire),
+                "forceMove" => Some(OrderLock::ForceMove),
                 _ => None,
             };
             if let Some(mode) = wanted {
@@ -459,6 +525,7 @@ fn apply(ctx: &mut MobileHudCtx<'_>, command: Command) -> Option<HudStep> {
                     // command bar's attack-move mode.
                     OrderLock::AttackMove => input.attack_move_chord(),
                     OrderLock::ForceFire => input.touch_force_fire(),
+                    OrderLock::ForceMove => input.touch_force_move(),
                 };
                 // A press on the armed button disarms it, locked or not.
                 let disarm = !lock && (armed || hud(|hud| hud.lock == Some(mode)));
@@ -470,6 +537,7 @@ fn apply(ctx: &mut MobileHudCtx<'_>, command: Command) -> Option<HudStep> {
                             input.set_queued_order_mode(crate::app::types::OrderMode::AttackMove);
                         }
                         OrderLock::ForceFire => input.set_touch_force_fire(true),
+                        OrderLock::ForceMove => input.set_touch_force_move(true),
                     }
                 }
                 return None;
@@ -483,6 +551,7 @@ fn apply(ctx: &mut MobileHudCtx<'_>, command: Command) -> Option<HudStep> {
             };
             if let Some(bar) = bar {
                 ctx.match_state.input.set_touch_force_fire(false);
+                ctx.match_state.input.set_touch_force_move(false);
                 return Some(HudStep::Action(HudDispatch::CommandBar(bar)));
             } else if order == "scatter" {
                 return Some(HudStep::Action(HudDispatch::Hotkey(
@@ -494,14 +563,34 @@ fn apply(ctx: &mut MobileHudCtx<'_>, command: Command) -> Option<HudStep> {
                 return Some(HudStep::Action(HudDispatch::Hotkey(
                     HotkeyCommand::FormationLine,
                 )));
+            } else if order == "waypoint" {
+                return Some(HudStep::Action(HudDispatch::Hotkey(
+                    HotkeyCommand::PlanningMode,
+                )));
             }
         }
         Command::Combat { kind } => {
             return Some(HudStep::Action(HudDispatch::CombatSelect { kind }));
         }
-        Command::Group { n, assign } if n < 10 => {
+        Command::Group { n, add, clear, .. } if n < 10 && (add || clear) => {
+            let mut ids = Vec::new();
+            if add {
+                ids = team(ctx.match_state.sim_runtime, n);
+                for id in selected_ids(ctx) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            return Some(HudStep::Action(HudDispatch::AssignTeam { slot: n, ids }));
+        }
+        Command::Group {
+            n, assign, center, ..
+        } if n < 10 => {
             return Some(HudStep::Action(HudDispatch::Hotkey(if assign {
                 HotkeyCommand::TeamCreate(n)
+            } else if center {
+                HotkeyCommand::TeamCenter(n)
             } else {
                 HotkeyCommand::TeamSelect(n)
             })));
@@ -604,6 +693,7 @@ fn apply(ctx: &mut MobileHudCtx<'_>, command: Command) -> Option<HudStep> {
         }
         Command::Building { action } => building_order(ctx, &action),
         Command::Pan { dx, dy } if dx.is_finite() && dy.is_finite() => {
+            // The overlay reports its drag in its own points.
             let scale = ctx.platform.window.scale_factor() as f32;
             crate::app::input::camera::pan_window_pixels(
                 ctx.match_state.input,
@@ -681,6 +771,30 @@ fn select(ctx: &mut MobileHudCtx<'_>, ids: Vec<u64>) {
     );
 }
 
+/// The selection's objects, in order.
+fn selected_ids(ctx: &MobileHudCtx<'_>) -> Vec<u64> {
+    crate::app::input::dispatch::selected_in_order(
+        ctx.match_state.input,
+        ctx.match_state.sim_runtime,
+        crate::app::shell_rules::active_rules(
+            ctx.frontend.rules_source,
+            ctx.shell_rules,
+            ctx.match_state.sim_runtime.rules(),
+        ),
+    )
+}
+
+/// Team `n`'s members.
+fn team(sim_runtime: &crate::app::match_runtime::sim_host::SimHost, n: usize) -> Vec<u64> {
+    sim_runtime
+        .runtime()
+        .map(|runtime| {
+            let mut teams = runtime.simulation.projected_control_groups();
+            std::mem::take(&mut teams[n])
+        })
+        .unwrap_or_default()
+}
+
 /// Keep only the selected objects of one kind: `infantry`, `vehicle` or
 /// `aircraft`.
 pub fn keep_category(ctx: &mut MobileHudCtx<'_>, kind: &str) {
@@ -753,6 +867,34 @@ fn select_all_type(ctx: &mut MobileHudCtx<'_>, type_name: &str) {
     if !ids.is_empty() {
         select(ctx, ids);
     }
+}
+
+/// iOS's order wheel: arm `order` for one click and click at `[x, y]`
+/// (window fractions), where the long press rested. The click spends the
+/// armed mode as any order does; a kept lock is armed again next tick.
+#[cfg(any(target_os = "ios", target_env = "ohos"))]
+fn order_at(ctx: &mut MobileHudCtx<'_>, order: &str, [x, y]: [f32; 2]) -> Option<HudStep> {
+    use crate::app::types::OrderMode;
+    if !(x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let input = &mut ctx.match_state.input;
+    input.reset_order_latches();
+    match order {
+        "attackMove" => input.set_queued_order_mode(OrderMode::AttackMove),
+        "forceFire" => input.set_touch_force_fire(true),
+        "forceMove" => input.set_touch_force_move(true),
+        _ => return None,
+    }
+    let window = ctx.platform.window.inner_size();
+    ctx.match_state.input.set_cursor_from_window_in_screen(
+        ctx.platform,
+        ctx.renderer,
+        ctx.frontend.screen,
+        x * window.width as f32,
+        y * window.height as f32,
+    );
+    Some(HudStep::Click(winit::event::MouseButton::Left))
 }
 
 /// The one selected object when it is an own building.
@@ -835,6 +977,7 @@ fn keep_modes(ctx: &mut MobileHudCtx<'_>) {
             input.set_queued_order_mode(crate::app::types::OrderMode::AttackMove);
         }
         Some(OrderLock::ForceFire) => input.set_touch_force_fire(true),
+        Some(OrderLock::ForceMove) => input.set_touch_force_move(true),
         None => {}
     }
     let aiming = input.targeting_mode().is_some();
@@ -872,7 +1015,10 @@ pub fn aim_touch(
         || ctx.match_state.paused()
         || ctx.match_state.is_input_locked()
     {
-        hud(|hud| hud.aim_radar_touch = None);
+        hud(|hud| {
+            hud.aim_radar_touch = None;
+            hud.aim_drag = None;
+        });
         return output;
     }
     let touch_id = touch.id;
@@ -980,6 +1126,7 @@ pub fn aim_touch(
         && ctx.match_state.input.touch_mapper().tracks_finger(touch_id)
         && ctx.match_state.input.touch_mapper().tracked_count() == 1;
     if !lone_tracked {
+        hud(|hud| hud.aim_drag = None);
         drop_aim_clicks(&mut output);
         return output;
     }
@@ -1081,7 +1228,86 @@ pub fn aim_touch(
         .input
         .set_cursor_position(old_cursor.0, old_cursor.1);
     drop_aim_clicks(&mut output);
+    if PHONE_PLAY {
+        output.held = false;
+        phone_aim_drag(ctx, touch, &mut output);
+    }
     output
+}
+
+/// On a phone one finger drags the aim as far as it moves, from wherever it
+/// lands, so the finger never hides it; two fingers move the map under it.
+fn phone_aim_drag(
+    ctx: &mut MobileHudCtx<'_>,
+    touch: &winit::event::Touch,
+    output: &mut crate::app::input::touch::TouchOutput,
+) {
+    for event in &mut output.events {
+        if matches!(event, Some(winit::event::WindowEvent::CursorMoved { .. })) {
+            *event = None;
+        }
+    }
+    let mapper = ctx.match_state.input.touch_mapper();
+    let lone = mapper.tracked_count() == 1 && !mapper.pan_active();
+    // The finger's point in the frame, leaving the cursor where it is.
+    let at = |ctx: &mut MobileHudCtx<'_>| {
+        let kept = (
+            ctx.match_state.input.cursor_x(),
+            ctx.match_state.input.cursor_y(),
+        );
+        ctx.match_state.input.set_cursor_from_window_in_screen(
+            ctx.platform,
+            ctx.renderer,
+            ctx.frontend.screen,
+            touch.location.x as f32,
+            touch.location.y as f32,
+        );
+        let finger = [
+            ctx.match_state.input.cursor_x(),
+            ctx.match_state.input.cursor_y(),
+        ];
+        ctx.match_state.input.set_cursor_position(kept.0, kept.1);
+        finger
+    };
+    match touch.phase {
+        winit::event::TouchPhase::Started if lone => {
+            let finger = at(ctx);
+            let aim = [
+                ctx.match_state.input.cursor_x(),
+                ctx.match_state.input.cursor_y(),
+            ];
+            hud(|hud| hud.aim_drag = Some((finger, aim)));
+        }
+        winit::event::TouchPhase::Moved if lone => {
+            if let Some((from, aim)) = hud(|hud| hud.aim_drag) {
+                let finger = at(ctx);
+                // The aim stays on the battlefield: Confirm and Cancel click
+                // where it is, and over the sidebar they would click a cameo.
+                let frame = crate::app::presentation::sidebar_surface::sidebar_frame(
+                    ctx.platform,
+                    ctx.settings,
+                    ctx.renderer,
+                    ctx.frontend.screen,
+                    ctx.match_state.match_presentation.sidebar_layout_spec(),
+                );
+                let (x, y, w, h) = frame.tactical_rect();
+                // The original sidebar floats over the battlefield's right edge.
+                let edge = if classic_sidebar() {
+                    frame.column().0.min(x + w)
+                } else {
+                    x + w
+                };
+                let (left, top) = (x as f32, y as f32);
+                let right = (edge.max(x + 1) - 1) as f32;
+                let bottom = (y + h.max(1) - 1) as f32;
+                ctx.match_state.input.set_cursor_position(
+                    (aim[0] + finger[0] - from[0]).clamp(left, right),
+                    (aim[1] + finger[1] - from[1]).clamp(top, bottom),
+                );
+            }
+        }
+        _ => hud(|hud| hud.aim_drag = None),
+    }
 }
 
 fn swallow(output: &mut crate::app::input::touch::TouchOutput) {
@@ -1131,11 +1357,20 @@ fn draw_pictures(
     if wanted.is_empty() {
         return;
     }
-    let (Some(assets), Some(runtime)) = (process_assets.manager(), sim_runtime.runtime()) else {
+    let Some(assets) = process_assets.manager() else {
+        return;
+    };
+    let (chrome, cameos): (Vec<String>, Vec<String>) =
+        wanted.into_iter().partition(|id| id.starts_with("chrome:"));
+    for id in chrome {
+        let picture = chrome_picture(assets, &id);
+        crate::touch_hud::keep_picture(id, picture);
+    }
+    let Some(runtime) = sim_runtime.runtime() else {
         return;
     };
     let palette = crate::app::presentation::sidebar_surface::load_sidebar_cameo_palette(assets);
-    for id in wanted {
+    for id in cameos {
         let picture = palette.as_ref().and_then(|palette| {
             crate::render::sidebar_cameo_atlas::cameo_picture(
                 &id,
@@ -1148,11 +1383,33 @@ fn draw_pictures(
     }
 }
 
+/// The original sidebar art the overlay dresses its keys in, asked for as
+/// `chrome:<side>:<file>:<frame>` (`allied`, `soviet` or `yuri`): that side's
+/// picture, as the sidebar draws it.
+fn chrome_picture(
+    assets: &crate::assets::asset_manager::AssetManager,
+    id: &str,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use crate::render::sidebar_chrome::SidebarTheme;
+    let mut parts = id.strip_prefix("chrome:")?.split(':');
+    let theme = match parts.next()? {
+        "allied" => SidebarTheme::Allied,
+        "soviet" => SidebarTheme::Soviet,
+        "yuri" => SidebarTheme::Yuri,
+        _ => return None,
+    };
+    let file = parts.next()?;
+    let frame = parts.next()?.parse().ok()?;
+    crate::render::sidebar_chrome::side_picture(assets, theme, file, frame)
+}
+
 /// A finger resting without a move reaches the long press here, from the
 /// frame service: the same answer as a held touch (`handler`), returning
 /// `true` when the select box's left press should be given straight to the
 /// mouse input.
 fn poll_long_press(ctx: &mut MobileHudCtx<'_>) -> bool {
+    // A long press [`held_on_column_click`] found off the sidebar this tick.
+    let held_at = hud(|hud| hud.held_at.take());
     if !tactical_gestures_allowed(ctx)
         || ctx.match_state.input.targeting_mode().is_some()
         || hud(|hud| hud.aim_radar_touch.is_some())
@@ -1160,7 +1417,9 @@ fn poll_long_press(ctx: &mut MobileHudCtx<'_>) -> bool {
         return false;
     }
     let now = crate::util::time::Instant::now();
-    let Some(origin) = ctx.match_state.input.touch_mapper_mut().poll_held(now) else {
+    let Some(origin) =
+        held_at.or_else(|| ctx.match_state.input.touch_mapper_mut().poll_held(now))
+    else {
         return false;
     };
     ctx.match_state.input.set_cursor_from_window_in_screen(
@@ -1183,9 +1442,60 @@ fn poll_long_press(ctx: &mut MobileHudCtx<'_>) -> bool {
     true
 }
 
+/// A finger resting on a tablet's original sidebar without a move: the
+/// original's right click there, at where it landed, for the frame loop to
+/// give. A long press anywhere else waits for [`finish_tick`].
+fn held_on_column_click(ctx: &mut MobileHudCtx<'_>) -> Option<HudStep> {
+    if !classic_sidebar()
+        || !tactical_gestures_allowed(ctx)
+        || ctx.match_state.input.targeting_mode().is_some()
+        || hud(|hud| hud.aim_radar_touch.is_some() || hud.held_at.is_some())
+    {
+        return None;
+    }
+    let now = crate::util::time::Instant::now();
+    let origin = ctx.match_state.input.touch_mapper_mut().poll_held(now)?;
+    ctx.match_state.input.set_cursor_from_window_in_screen(
+        ctx.platform,
+        ctx.renderer,
+        ctx.frontend.screen,
+        origin.x as f32,
+        origin.y as f32,
+    );
+    if !held_on_column(ctx) {
+        hud(|hud| hud.held_at = Some(origin));
+        return None;
+    }
+    // The mapper's own events would only move the cursor there and click.
+    let _ = ctx
+        .match_state
+        .input
+        .touch_mapper_mut()
+        .begin_held_right(winit::event::DeviceId::dummy());
+    Some(HudStep::Click(winit::event::MouseButton::Right))
+}
+
+/// Whether a long press rests on a tablet's original sidebar, where it is
+/// the original's right click rather than a unit's card or the select box.
+pub fn held_on_column(ctx: &MobileHudCtx<'_>) -> bool {
+    classic_sidebar()
+        && crate::app::input::cursor::current_sidebar_view_hit(
+            ctx.platform,
+            ctx.renderer,
+            ctx.frontend.screen,
+            ctx.match_state.input,
+            ctx.match_state.match_presentation.sidebar_layout_spec(),
+            |frame| ctx.match_state.match_presentation.radar_aperture(frame),
+            ctx.settings,
+        )
+}
+
 /// A long press: the object under it gets an info card (true); on empty
 /// ground the caller draws the select box (false). Aiming, it does nothing.
-pub fn long_press(ctx: &MobileHudCtx<'_>) -> bool {
+/// On a phone, where a drag draws the box, a long press on an own object adds it
+/// to the selection or takes it out, as a Shift click does, and on empty
+/// ground does nothing.
+pub fn long_press(ctx: &mut MobileHudCtx<'_>) -> bool {
     if !tactical_gestures_allowed(ctx) {
         return true;
     }
@@ -1208,18 +1518,70 @@ pub fn long_press(ctx: &MobileHudCtx<'_>) -> bool {
     if ctx.match_state.input.targeting_mode().is_some() {
         return true;
     }
-    match object_under_cursor(
+    #[cfg(native_hud)]
+    crate::touch_hud::haptic();
+    let under = object_under_cursor(
         ctx.config,
         ctx.frontend,
         ctx.match_state.as_view(),
         ctx.shell_rules,
-    ) {
+    );
+    if PHONE_PLAY
+        && let Some(id) = under.filter(|&id| selectable_own(ctx, id))
+    {
+        let mut ids = selected_ids(ctx);
+        if let Some(at) = ids.iter().position(|&kept| kept == id) {
+            ids.remove(at);
+        } else {
+            ids.push(id);
+        }
+        select(ctx, ids);
+        return true;
+    }
+    // iOS's phone overlay may take a long press off the player's own
+    // objects for its order wheel.
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    if crate::touch_hud::long_press_claimed() {
+        return true;
+    }
+    match under {
         Some(id) => {
             hud(|hud| hud.info = Some(id));
             true
         }
-        None => false,
+        // With Android's Camera Stick off one finger pans, and the held press
+        // is the only way left to draw the box.
+        #[cfg(target_os = "android")]
+        None if ctx.settings.touch_one_finger_pan() => false,
+        None => PHONE_PLAY,
     }
+}
+
+/// Whether the player may select `id`, their own object.
+fn selectable_own(ctx: &MobileHudCtx<'_>, id: u64) -> bool {
+    let Some(runtime) = ctx.match_state.sim_runtime.runtime() else {
+        return false;
+    };
+    let sim = &runtime.simulation;
+    let control = sim.control_projection();
+    let rules = crate::app::shell_rules::active_rules(
+        ctx.frontend.rules_source,
+        ctx.shell_rules,
+        ctx.match_state.sim_runtime.rules(),
+    );
+    let owner = crate::app::input::commands::preferred_local_owner_name(ctx.match_state.sim_runtime);
+    sim.entities().get_with_core(id).is_some_and(|(entity, core)| {
+        owner.is_some_and(|owner| sim.interner().get(&owner) == Some(entity.owner()))
+            && control.can_select(entity.owner())
+            && crate::app::input::entity_pick::is_local_player_selectable_object(
+                sim.interner(),
+                &control,
+                rules,
+                entity,
+                core.status(),
+                core.health(),
+            )
+    })
 }
 
 /// A tap that clicked: a second one on the same own unit type soon after
@@ -1325,6 +1687,27 @@ pub(crate) fn radar_fraction(
     Some([rect.x / w, rect.y / h, rect.w / w, rect.h / h])
 }
 
+/// A tablet's original sidebar column as fractions of the frame (`x, y, w, h`).
+fn column_fraction(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    presentation: &MatchPresentationState,
+    settings: &RetailOptionsProfile,
+) -> [f32; 4] {
+    let frame = crate::app::presentation::sidebar_surface::sidebar_frame(
+        platform,
+        settings,
+        renderer,
+        screen,
+        presentation.sidebar_layout_spec(),
+    );
+    let (x, y, w, h) = frame.column();
+    let (fw, fh) = frame.frame_size();
+    let (fw, fh) = (fw.max(1) as f32, fh.max(1) as f32);
+    [x as f32 / fw, y as f32 / fh, w as f32 / fw, h as f32 / fh]
+}
+
 /// The part of the floating column the screen shows while the overlay is on:
 /// the radar's map aperture in `frame`'s pixels, without expanding into the
 /// surrounding housing bezel (`composite_area` scales it to target pixels and
@@ -1334,7 +1717,7 @@ pub(crate) fn column_copy_area(
     presentation: &MatchPresentationState,
     frame: crate::ui::sidebar::SidebarFrame,
 ) -> Option<crate::ui::sidebar::Rect> {
-    if !active() {
+    if !active() || classic_sidebar() {
         return None;
     }
     presentation.radar_aperture(frame)
@@ -1345,7 +1728,7 @@ pub(crate) fn column_copy_area(
 /// cursors and `NoForceShield`), falling back to the armed superweapon's
 /// `Action=` cursor when `targeting_mode` is still armed on a frame whose
 /// cursor feedback is momentarily absent or overridden.
-#[cfg(target_os = "android")]
+#[cfg(native_hud)]
 fn super_weapon_aim_cursor_id(
     input: &crate::app::input::state::MatchInputState,
     rules: Option<&crate::rules::ruleset::RuleSet>,
@@ -1372,8 +1755,8 @@ fn super_weapon_aim_cursor_id(
 /// `x/y/w/h` for its SHP's render bounds and `fieldX/Y/W/H` for the
 /// battlefield, so the overlay can decide whether the confirm keys fit above
 /// it. None while no building is placed, or when the art gives no bounds.
-/// Android's overlay alone reads it; the browser page ignores `aimAt`.
-#[cfg(target_os = "android")]
+/// The native overlays alone read it; the browser page ignores `aimAt`.
+#[cfg(native_hud)]
 fn aim_at(
     platform: &PlatformState,
     renderer: &RendererState,
@@ -1477,6 +1860,7 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
     let lock = hud(|hud| hud.lock).map(|lock| match lock {
         OrderLock::AttackMove => "attackMove",
         OrderLock::ForceFire => "forceFire",
+        OrderLock::ForceMove => "forceMove",
     });
     let factory_ready = items.iter().any(|item| {
         item.get("tab")
@@ -1500,6 +1884,8 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
         "orderLock": lock,
         "attackMove": input.attack_move_chord(),
         "forceFire": input.touch_force_fire(),
+        "forceMove": input.touch_force_move(),
+        "planning": input.planning().active(),
         "repair": presentation.sidebar().gadgets().repair_mode_on,
         "sell": presentation.sidebar().gadgets().sell_mode_on,
         "replay": match_view.match_diagnostics.is_replay_playback(),
@@ -1511,6 +1897,9 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
         if ctx.settings.shift_queue() {
             out["batchCount"] = json!(ctx.settings.shift_queue_count());
         }
+    }
+    #[cfg(native_hud)]
+    {
         if let Some(aim_at) = aim_at(
             ctx.platform,
             ctx.renderer,
@@ -1523,6 +1912,13 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
         ) {
             out["aimAt"] = aim_at;
         }
+    }
+    // iOS's view distance strip: the zoom the camera eases to, and the one a
+    // match starts at (1, HD art or not: `hd_art::HD_MIN_ZOOM`).
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    {
+        out["zoom"] = json!(input.zoom_target());
+        out["zoomBase"] = json!(crate::render::hd_art::HD_MIN_ZOOM);
     }
 
     if let Some(view) = presentation.sidebar().projection().view() {
@@ -1573,6 +1969,16 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
     ) {
         out["radar"] = json!(radar);
     }
+    // A tablet plays the original sidebar: the overlay keeps clear of it.
+    if classic_sidebar() {
+        out["column"] = json!(column_fraction(
+            ctx.platform,
+            ctx.renderer,
+            frontend.screen,
+            presentation,
+            ctx.settings,
+        ));
+    }
 
     out["items"] = Value::Array(items);
     out["supers"] = Value::Array(supers);
@@ -1585,9 +1991,12 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
     if let Some(runtime) = match_view.sim_runtime.runtime() {
         let sim = &runtime.simulation;
         let rules = &runtime.resources.rules;
+        let owner =
+            crate::app::input::commands::preferred_local_owner_name(match_view.sim_runtime)
+                .and_then(|owner| sim.interner().get(&owner));
         // Per type: its id, name, count, summed health ratio, whether it is
-        // a building and whether it deploys.
-        let mut groups: Vec<(String, String, usize, f32, bool, bool)> = Vec::new();
+        // a building, whether it deploys and whether all of it is the player's.
+        let mut groups: Vec<(String, String, usize, f32, bool, bool, bool)> = Vec::new();
         for id in &selected {
             let Some((entity, core)) = sim.entities().get_with_core(*id) else {
                 continue;
@@ -1595,12 +2004,14 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
             let type_name = sim.interner().resolve(entity.type_ref());
             let object = rules.object(type_name);
             let ratio = health_ratio(core.health(), object);
+            let mine = owner == Some(entity.owner());
             if let Some(group) = groups
                 .iter_mut()
                 .find(|group| group.0.eq_ignore_ascii_case(type_name))
             {
                 group.2 += 1;
                 group.3 += ratio;
+                group.6 &= mine;
                 continue;
             }
             let building = entity.category().is_structure();
@@ -1614,12 +2025,13 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
                 ratio,
                 building,
                 deploys,
+                mine,
             ));
         }
         out["selection"] = Value::Array(
             groups
                 .into_iter()
-                .map(|(id, name, count, ratio, building, deploys)| {
+                .map(|(id, name, count, ratio, building, deploys, mine)| {
                     json!({
                         "id": id,
                         "name": name,
@@ -1627,6 +2039,7 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
                         "hp": ratio / count as f32,
                         "building": building,
                         "deploy": deploys,
+                        "mine": mine,
                     })
                 })
                 .collect(),
@@ -1639,15 +2052,13 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
             out["building"] = json!({
                 "id": id,
                 "name": ui_name(object, type_name, csf),
+                "makes": object.map_or(Vec::new(), makes),
                 // A unit factory: a construction yard has no primary or rally point.
                 "factory": object.and_then(|object| object.factory_type()).is_some_and(
                     |factory| factory != crate::rules::object_type::FactoryType::BuildingType
                 ),
             });
         }
-        let owner =
-            crate::app::input::commands::preferred_local_owner_name(match_view.sim_runtime)
-                .and_then(|owner| sim.interner().get(&owner));
         let shown = hud(|hud| hud.info)
             .and_then(|id| Some((id, sim.entities().get_with_core(id)?)))
             .filter(|(_, (_, core))| core.health().current() > 0);
@@ -1672,6 +2083,34 @@ fn snapshot(ctx: &mut MobileHudCtx<'_>) -> Value {
         out["groups"] = Value::Array((1..=5).map(|n| json!(teams[n].len())).collect());
     }
     out
+}
+
+/// A production strip's name in the overlay's words.
+fn category_name(category: crate::sim::production::ProductionCategory) -> &'static str {
+    use crate::sim::production::ProductionCategory;
+    match category {
+        ProductionCategory::Building => "building",
+        ProductionCategory::Defense => "defense",
+        ProductionCategory::Infantry => "infantry",
+        ProductionCategory::Vehicle => "vehicle",
+        ProductionCategory::Aircraft => "aircraft",
+        ProductionCategory::Ship => "ship",
+    }
+}
+
+/// What a factory building puts out, as [`category_name`]s: none for any
+/// other building. A construction yard builds defenses too. The categories
+/// follow `sim::production::factory_category_for_building`.
+fn makes(object: &crate::rules::object_type::ObjectType) -> Vec<&'static str> {
+    use crate::rules::object_type::FactoryType;
+    match object.factory_type() {
+        Some(FactoryType::BuildingType) => vec!["building", "defense"],
+        Some(FactoryType::InfantryType) => vec!["infantry"],
+        Some(FactoryType::UnitType) if object.naval => vec!["ship"],
+        Some(FactoryType::UnitType) => vec!["vehicle"],
+        Some(FactoryType::AircraftType) => vec!["aircraft"],
+        None => Vec::new(),
+    }
 }
 
 /// The type's name as the game shows it, or its id.
@@ -1809,6 +2248,7 @@ fn strip_items(
             .is_repeating(&item.type_id, item.queue_category);
         items.push(json!({
             "tab": tab,
+            "kind": category_name(category),
             "id": id,
             "name": item.display_name,
             "cost": item.cost,

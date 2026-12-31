@@ -94,7 +94,8 @@ pub mod app {
 
     #[cfg(any(
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-        target_os = "android"
+        target_os = "android",
+        target_os = "ios"
     ))]
     pub mod keyboard_shim;
 
@@ -211,16 +212,22 @@ mod root_leaves {
     #[cfg(any(
         test,
         feature = "test-support",
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     pub mod touch_hud;
+    // HarmonyOS's ArkTS overlay, which plays iOS's (`ohos/app/.../hud`).
+    #[cfg(target_env = "ohos")]
+    pub mod ohos_hud;
 }
+
+#[cfg(target_env = "ohos")]
+pub use root_leaves::ohos_hud;
 
 #[cfg(any(
     test,
     feature = "test-support",
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub use root_leaves::touch_hud;

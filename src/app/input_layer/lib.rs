@@ -51,7 +51,7 @@ use vera20k_ui::ui;
 use vera20k_util::util;
 
 #[cfg(any(
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 use vera20k_app_leaf::touch_hud;
@@ -87,7 +87,7 @@ pub mod app {
         #[cfg(target_os = "macos")]
         pub use vera20k_app_leaf::app::input::mac_pointer;
 
-        #[cfg(any(target_os = "android", test, feature = "test-support"))]
+        #[cfg(any(target_os = "android", target_env = "ohos", test, feature = "test-support"))]
         pub mod android_back;
         #[cfg(any(target_os = "android", test, feature = "test-support"))]
         pub mod android_mouse;

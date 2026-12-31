@@ -1,0 +1,184 @@
+--- a/src/platform_impl/ohos/main_wake.rs
++++ b/src/platform_impl/ohos/main_wake.rs
+@@ -1,12 +1,36 @@
+-use std::sync::{
+-    atomic::{AtomicBool, Ordering},
+-    Arc, Mutex,
++use std::{
++    sync::{mpsc, Arc, Mutex},
++    time::{Duration, Instant},
+ };
+ 
++/// How long turns may follow one another inside one task of the system's main handler. A wake
++/// sent during a turn is dispatched by the same N-API queue drain that runs the turn, so frames
++/// that outlast the VSync period (each is pre-armed while the last one draws) never return to the
++/// handler: it answers no input, and HarmonyOS ends the app after 6 seconds (`THREAD_BLOCK_6S`).
++const MAX_CHAIN: Duration = Duration::from_millis(32);
++
++/// How long a wake past [`MAX_CHAIN`] waits, on another thread, for the drain to end.
++const YIELD: Duration = Duration::from_millis(1);
++
++type Waker = Arc<dyn Fn() + Send + Sync>;
++
++#[derive(Default)]
++struct State {
++    requested: bool,
++    in_turn: bool,
++    /// A wake came during the running turn; [`MainWake::end_turn`] sends it.
++    held: bool,
++    /// The last turn sent its wake straight into the queue that ran it, so the next turn
++    /// continues the chain.
++    chained: bool,
++    chain_started: Option<Instant>,
++    waker: Option<Waker>,
++    yielding: Option<mpsc::Sender<Waker>>,
++}
++
+ #[derive(Default)]
+ pub(crate) struct MainWake {
+-    requested: AtomicBool,
+-    waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
++    state: Mutex<State>,
+ }
+ 
+ impl std::fmt::Debug for MainWake {
+@@ -17,22 +41,121 @@
+ 
+ impl MainWake {
+     pub(crate) fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+-        *self.waker.lock().unwrap() = Some(Arc::new(waker));
++        self.state.lock().unwrap().waker = Some(Arc::new(waker));
+     }
+ 
+     pub(crate) fn notify(&self) {
+-        if self.requested.swap(true, Ordering::AcqRel) {
++        let waker = {
++            let mut state = self.state.lock().unwrap();
++            if state.requested {
++                return;
++            }
++            let Some(waker) = state.waker.clone() else {
++                return;
++            };
++            state.requested = true;
++            if state.in_turn {
++                // The queue runs nothing before this turn ends; only then is its length known.
++                state.held = true;
++                return;
++            }
++            waker
++        };
++        waker();
++    }
++
++    pub(crate) fn begin_turn(&self) {
++        let mut state = self.state.lock().unwrap();
++        state.requested = false;
++        state.in_turn = true;
++        if !std::mem::take(&mut state.chained) {
++            state.chain_started = Some(Instant::now());
++        }
++    }
++
++    /// The turn is over: send the wake it held, from another thread once the main handler has had
++    /// this one if the chain of turns is past [`MAX_CHAIN`].
++    pub(crate) fn end_turn(&self) {
++        let mut state = self.state.lock().unwrap();
++        state.in_turn = false;
++        if !std::mem::take(&mut state.held) {
+             return;
+         }
+-        let waker = self.waker.lock().unwrap().clone();
+-        if let Some(waker) = waker {
++        let Some(waker) = state.waker.clone() else {
++            return;
++        };
++        let long = state.chain_started.is_some_and(|started| started.elapsed() >= MAX_CHAIN);
++        if long && state.yielding.is_none() {
++            let (send, receive) = mpsc::channel::<Waker>();
++            let spawned =
++                std::thread::Builder::new().name("winit-ohos-yield".into()).spawn(move || {
++                    while let Ok(waker) = receive.recv() {
++                        std::thread::sleep(YIELD);
++                        waker();
++                    }
++                });
++            if spawned.is_ok() {
++                state.yielding = Some(send);
++            }
++        }
++        let unsent = match &state.yielding {
++            Some(yielding) if long => yielding.send(waker).err().map(|error| error.0),
++            _ => Some(waker),
++        };
++        state.chained = unsent.is_some();
++        drop(state);
++        if let Some(waker) = unsent {
+             waker();
+-        } else {
+-            self.requested.store(false, Ordering::Release);
+         }
+     }
++}
+ 
+-    pub(crate) fn begin_turn(&self) {
+-        self.requested.store(false, Ordering::Release);
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn counted() -> (MainWake, mpsc::Receiver<std::thread::ThreadId>) {
++        let wake = MainWake::default();
++        let (send, receive) = mpsc::channel();
++        wake.set_waker(move || send.send(std::thread::current().id()).unwrap());
++        (wake, receive)
++    }
++
++    #[test]
++    fn a_short_turn_sends_one_wake_as_it_ends() {
++        let (wake, wakes) = counted();
++        wake.begin_turn();
++        wake.notify();
++        wake.notify();
++        wake.end_turn();
++        assert_eq!(wakes.try_recv().unwrap(), std::thread::current().id());
++        assert!(wakes.recv_timeout(Duration::from_millis(50)).is_err());
++    }
++
++    /// The next frame's VSync arrives early in a long turn.
++    #[test]
++    fn a_long_turn_yields_the_thread_however_early_its_wake_came() {
++        let (wake, wakes) = counted();
++        wake.begin_turn();
++        wake.notify();
++        std::thread::sleep(MAX_CHAIN);
++        wake.end_turn();
++        let from = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
++        assert_ne!(from, std::thread::current().id());
++    }
++
++    #[test]
++    fn short_turns_in_a_chain_yield_once_together_past_the_limit() {
++        let (wake, wakes) = counted();
++        let turn = || {
++            wake.begin_turn();
++            wake.notify();
++            std::thread::sleep(MAX_CHAIN * 2 / 3);
++            wake.end_turn();
++            wakes.recv_timeout(Duration::from_secs(2)).unwrap() == std::thread::current().id()
++        };
++        assert!(turn(), "the first turn is under the limit");
++        assert!(!turn(), "the second is not");
++        assert!(turn(), "the turn after the yield starts a new chain");
+     }
+ }
+--- a/src/platform_impl/ohos/mod.rs
++++ b/src/platform_impl/ohos/mod.rs
+@@ -1337,6 +1337,7 @@
+                     }
+                 });
+             }
++            self.window_target.p.main_wake.end_turn();
+         });
+         Ok(())
+     }

@@ -530,7 +530,7 @@ pub(crate) fn chat_open_touch_edit(state: &mut AppState) -> bool {
 }
 
 #[cfg(any(
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub(crate) fn chat_send_line(state: &mut AppState, text: &str) {
@@ -634,7 +634,7 @@ pub(crate) fn chat_backspace(state: &mut AppState) {
     apply_chat_effects(state, effects);
 }
 
-#[cfg(target_os = "android")]
+#[cfg(native_hud)]
 pub(crate) fn chat_send_touch(state: &mut AppState) -> bool {
     let rules_source = crate::app::shell_rules::RulesSource::of(
         state.frontend.chrome.shell_route(),
@@ -3061,14 +3061,14 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
         &state.settings,
     );
     // Minimap: gamemd re-centers only on press edges and ignores held motion
-    // A finger drag on either Android radar or the browser HUD moves the
-    // camera and consumes the release without an order.
+    // A finger drag on a phone's or tablet's radar or the browser HUD moves
+    // the camera and consumes the release without an order.
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     if state.match_state.input.minimap_press_button() == Some(MouseButton::Left)
-        && (cfg!(target_os = "android") || crate::touch_hud::active())
+        && (cfg!(native_hud) || crate::touch_hud::active())
         && state.match_state.input.cursor_from_touch()
         && !state.match_state.is_input_locked()
     {

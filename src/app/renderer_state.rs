@@ -64,6 +64,14 @@ pub struct RendererState {
     /// The sidebar's own surface, made by the first match frame and following
     /// the frame and the Sidebar size (`render_game`).
     pub sidebar_surface: Option<crate::app::presentation::sidebar_surface::SidebarSurface>,
+    /// What the battlefield render kept from its last frame for the next one
+    /// to reuse while its inputs hold still: the sidebar's instances and the
+    /// static ground's (`presentation::render::RetainedDraw`). That type lives
+    /// in the presentation layer above this crate, so the slot holds it
+    /// type-erased and only the render reads it back.
+    pub retained_draw: Option<Box<dyn std::any::Any>>,
+    /// Reusable scratch vector for per-frame combat light records.
+    pub combat_lights_scratch: Vec<crate::render::combat_light::CombatLightDrawRecord>,
     /// The active-game shells' own surface, made by the first one painted and
     /// following the frame (`in_game_shell::render_shell_frame`).
     pub in_game_shell_surface: Option<crate::render::scaled_copy::ScaledSurface>,
@@ -351,7 +359,7 @@ impl PendingRendererParts {
     ) -> crate::render::terrain_draw::TerrainDrawRenderer {
         let mut terrain_draw_renderer = terrain_build.finish();
         terrain_draw_renderer.set_gpu_timer(gpu.timer().clone());
-        if gpu.shared_memory_graphics() {
+        if gpu.shared_memory_graphics() && !cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) {
             terrain_draw_renderer.set_passes_per_submission(
                 crate::render::terrain_draw::SHARED_MEMORY_PASSES_PER_SUBMISSION,
             );
@@ -476,6 +484,8 @@ impl RendererState {
             shell_surface_presenter,
             upscale_pass: None,
             sidebar_surface: None,
+            retained_draw: None,
+            combat_lights_scratch: Vec::new(),
             in_game_shell_surface: None,
             status_screen_fill,
             status_card_glow,
@@ -733,7 +743,9 @@ impl FramePassLog {
     ) {
         use crate::util::time::{Duration, Instant};
         self.frames += 1;
-        let probing = gpu.shared_memory_graphics() && self.frames <= Self::PROBE_FRAMES;
+        let probing = gpu.shared_memory_graphics()
+            && !cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos"))
+            && self.frames <= Self::PROBE_FRAMES;
         overlay.set_startup_probe(probing);
         // The panel takes its own sample while it shows.
         let gpu_ms = (probing && !overlay.is_visible())
@@ -808,12 +820,12 @@ pub fn match_zoom_geometry(
     // The touch HUD lays its overlay over the whole window, so
     // its battlefield fills the window too: never the 4:3 frame's bars.
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     let original_shape = profile.original_shape() && !crate::touch_hud::active();
     #[cfg(not(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     )))]
     let original_shape = profile.original_shape();

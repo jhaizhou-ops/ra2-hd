@@ -2808,4 +2808,8 @@ animated world-order cursor in the final frame. The profile records ordinary
 production and visible field cleanup. Its elapsed frames, object IDs and RNG
 are captured Rust inputs, rather than native mission goldens. Native source,
 Cell lighting and TMP comparisons live with the radiation oracle and tests.
+Both profiles were captured against Original AI, and their launches seat
+every computer there (`original_ai_slots`): VERA AI, the default since,
+moves the enemy differently, and the Snow DESO then stopped one cell short
+of (37,86) before its first Deploy.
 

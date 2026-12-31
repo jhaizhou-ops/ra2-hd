@@ -1111,7 +1111,7 @@ impl SidebarPresentation {
     }
 
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     pub(crate) fn touch_hud_rects_mut(&mut self) -> &mut TouchHudRects {

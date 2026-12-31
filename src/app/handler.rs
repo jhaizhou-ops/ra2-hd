@@ -7,6 +7,7 @@
 mod about_to_wait;
 #[cfg(target_os = "android")]
 mod classic_touch;
+mod pointer;
 mod routing;
 mod screen_keys;
 mod screen_wheel;
@@ -46,6 +47,12 @@ use crate::app::shell_wol::leaf::Pointer;
 use crate::app::ui_sound::{UiSounds, play_ui_sounds};
 use crate::ui::pause_menu::InGameMenuState;
 use crate::ui::shell::controller::DialogController;
+#[cfg(target_os = "android")]
+use pointer::pump_android_pointer;
+#[cfg(target_env = "ohos")]
+use pointer::pump_ohos_back;
+#[cfg(native_hud)]
+use pointer::touch_on_sidebar_column;
 use winit::event::{ElementState, KeyEvent};
 
 /// Normalized mouse-wheel input from one winit `MouseWheel` event.
@@ -308,7 +315,7 @@ impl App {
         // state.
         match_state.input.touch_mapper_mut().reset();
         #[cfg(any(
-            target_os = "android",
+            native_hud,
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         ))]
         crate::app::mobile_hud::cancel_aim_radar_touch();
@@ -842,12 +849,16 @@ impl App {
     /// Android: the dialog the current page has open, if any. A page whose
     /// dialog ignored the press would otherwise run the page's Back and leave
     /// the page with the dialog still in its state.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     fn android_back_cancel_dialog(state: &mut AppState, event_loop: &ActiveEventLoop) -> bool {
         // The startup-failure card has no close: its only action besides the
         // import is Quit, which is what BACK does there.
+        // Not while it copies: the copy, gigabytes of it, would start over. The
+        // card's Cancel ends one on purpose.
         if state.frontend.main_menu.shell_error().is_some() {
-            event_loop.exit();
+            if !crate::util::import_status::running() {
+                event_loop.exit();
+            }
             return true;
         }
         // The network cards: the failure box has one button, which finishes it,
@@ -1001,6 +1012,8 @@ impl App {
             );
             return true;
         }
+        // The mod name dialog is Android-only (opened from its Mods page).
+        #[cfg(target_os = "android")]
         if state.frontend.mods.name_dialog().is_some() {
             let on_mods_page = crate::app::input::precedence::route_page(
                 &state.frontend,
@@ -1029,7 +1042,7 @@ impl App {
     /// Android: whether the screen takes BACK at all. A screen without a Back
     /// (the loading screen, for one) drops the press: the activity never
     /// finishes the task on BACK (`input::android_back`).
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     fn android_back_consumes(state: &AppState) -> bool {
         if state.frontend.replays.playing()
             || state.frontend.main_menu.shell_message_box().is_some()
@@ -1086,7 +1099,7 @@ impl App {
     /// it as the page's own Back (the sidebar's last row); the main menu asks
     /// Exit's confirmation; a movie or the credits roll take their Escape. The
     /// press is this frame's, so it can never carry into another page.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     fn android_back(state: &mut AppState, event_loop: &ActiveEventLoop) {
         // A dialog the page has open answers BACK as its Cancel before the
         // page's own Back runs, or the page would leave with the dialog open.
@@ -1145,7 +1158,7 @@ impl App {
     }
 
     /// Android: the page Back a shell page's own last sidebar row runs.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     fn android_back_page(state: &mut AppState, screen: ScreenPage) {
         use crate::app::frontend::shell_transition::ShellSlideKind;
         use crate::app::shell_driver::ShellExitThen;
@@ -1326,7 +1339,7 @@ impl App {
     /// are the Escape key's press. An open menu closes on it first; otherwise
     /// the Escape edge runs, whose binding opens the pause menu. A BACK press
     /// left over when the match ends is dropped (`input::android_back`).
-    #[cfg(any(target_os = "android", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_env = "ohos", target_os = "macos"))]
     fn escape_press_in_game(state: &mut AppState) {
         if state.frontend.replays.playing() {
             Self::replays(state, crate::app::shell_driver::ReplaysStep::Return);
@@ -1485,7 +1498,9 @@ impl App {
                 event_loop.set_control_flow(ControlFlow::Poll);
             }
             Ok(super::initialize::InitializationStep::Ready(state, events, deferred)) => {
-                let mut state = *state;
+                #[cfg(target_os = "ios")]
+                crate::ios::startup_cover(crate::ios::StartupCover::Gone);
+                let mut state = state;
                 self.canonical_dummy_guard = Some(
                     state
                         .process_assets
@@ -1636,6 +1651,8 @@ impl App {
                     ));
                 }
                 log::error!("Failed to initialize: {:#}", err);
+                #[cfg(target_os = "ios")]
+                crate::ios::startup_cover(crate::ios::StartupCover::Failed);
                 if self.spawn_request.is_some() || self.replay_request.is_some() {
                     self.startup_failure = Some(format!("Spawn initialization failed: {err:#}"));
                 } else if cfg!(not(all(target_arch = "wasm32", target_os = "unknown")))
@@ -1668,48 +1685,7 @@ impl App {
         if Self::begin_network_goodbye(state) {
             return;
         }
-        event_loop.exit();
-    }
-}
-
-/// Android: turns the activity's queued pointing-device events into window events.
-#[cfg(target_os = "android")]
-fn pump_android_pointer(app: &mut App, event_loop: &ActiveEventLoop) {
-    let window_id = app
-        .state
-        .as_ref()
-        .map(|state| state.platform.window.id())
-        .or_else(|| {
-            app.pending_initialization
-                .as_ref()
-                .map(|job| job.window_id())
-        });
-    let Some(window_id) = window_id else { return };
-    // The activity hands every BACK press here (`VeraActivity.nativeBackPressed`)
-    // and this pump routes it (`App::android_back`). The in-match flag tells the
-    // activity when to keep the edge gestures and a pointer's BACK off the
-    // match; a press left over when the match ends is dropped.
-    crate::app::input::android_back::set_in_match(
-        app.state
-            .as_ref()
-            .is_some_and(|state| *state.frontend.chrome.screen() == GameScreen::InGame),
-    );
-    if crate::app::input::android_back::take()
-        && let Some(state) = app.state.as_mut()
-    {
-        App::android_back(state, event_loop);
-        state.platform.window.request_redraw();
-    }
-    let mut translated = Vec::new();
-    for event in crate::app::input::android_mouse::take() {
-        let in_game = app.state.as_ref().is_some_and(|state| {
-            *state.frontend.chrome.screen() == GameScreen::InGame && !state.match_state.paused()
-        });
-        app.android_pointer
-            .translate(event, in_game, &mut translated);
-        for event in translated.drain(..) {
-            app.window_event(event_loop, window_id, event);
-        }
+        crate::app::headless::quit(event_loop);
     }
 }
 
@@ -1724,6 +1700,8 @@ impl ApplicationHandler for App {
         // not a frame behind the system one.
         #[cfg(target_os = "android")]
         pump_android_pointer(self, _event_loop);
+        #[cfg(target_env = "ohos")]
+        pump_ohos_back(self, _event_loop);
     }
 
     /// The activity's pointer and BACK wakes. `new_events` does not run for a
@@ -1737,7 +1715,17 @@ impl ApplicationHandler for App {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
+    /// HarmonyOS: the Ability's back-press interceptor wakes the loop
+    /// (ohos/lib_main), so the press is answered without other input.
+    #[cfg(target_env = "ohos")]
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
+        pump_ohos_back(self, event_loop);
+        if let Some(state) = self.state.as_ref() {
+            state.platform.window.request_redraw();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {}
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -1745,7 +1733,7 @@ impl ApplicationHandler for App {
             return;
         }
         if self.state.is_some() {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             {
                 let state = self.state.as_mut().expect("checked initialized app");
                 if let Err(error) = state.renderer.gpu.restore_surface() {
@@ -1772,6 +1760,12 @@ impl ApplicationHandler for App {
                 state.platform.window.request_redraw();
             }
             return;
+        }
+        // The app bundle's menu, which AppKit has built by now, in the
+        // player's language.
+        #[cfg(target_os = "macos")]
+        if self.ask_for_game_folder {
+            super::mac_menu::localize();
         }
         // Asked once AppKit has launched and activated the app; macOS keeps a
         // chooser from any other process behind the app the player was using.
@@ -1838,14 +1832,17 @@ impl ApplicationHandler for App {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         {
             // winit requires every native render surface to be dropped before
             // this callback returns. A startup continuation owns its GPU in a
             // closure, so drop it too and restart initialization on resume.
             // https://docs.rs/winit/0.30.13/winit/application/trait.ApplicationHandler.html#method.suspended
-            self.android_pointer = Default::default();
-            let _ = crate::app::input::android_mouse::take();
+            #[cfg(target_os = "android")]
+            {
+                self.android_pointer = Default::default();
+                let _ = crate::app::input::android_mouse::take();
+            }
             self.pending_initialization = None;
             if let Some(state) = self.state.as_mut() {
                 state.renderer.gpu.suspend_surface();
@@ -1894,6 +1891,14 @@ impl ApplicationHandler for App {
         self.run_about_to_wait(event_loop);
     }
 
+    /// The system runs low on memory: give back the game files' pages, which
+    /// come back from the disk when read again.
+    #[cfg(target_env = "ohos")]
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        log::info!("The system is low on memory");
+        crate::assets::mix_archive::mapped_pages::release();
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(state) = self.state.as_mut() {
             let _ = crate::app::match_runtime::sim_tick_driver::flush_replay_log(state);
@@ -1917,6 +1922,16 @@ impl ApplicationHandler for App {
         // or a page unload tears down a running game.
         #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
         self.browser_exiting();
+        // HarmonyOS ends here, not in `entry::finish`: a restart the run asked
+        // for (the PC's finished import, as the macOS app's) starts now.
+        #[cfg(target_env = "ohos")]
+        if let Some(state) = self.state.as_mut()
+            && state.exit.take_restart().is_some()
+            && crate::ohos_hud::restart()
+        {
+            log::info!("Starting VERA20k again");
+            log::logger().flush();
+        }
     }
 }
 

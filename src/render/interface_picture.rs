@@ -197,6 +197,71 @@ pub fn find<'a>(
     }
 }
 
+/// VERA's HD art (`docs/en/hd-art.md`, "HD interface"): the art pack's
+/// picture for the interface file `file_name` whose bytes are `file`, read
+/// as [`find`] reads the picture beside it on the file's own canvas
+/// (`original`; a mod's `PictureSize=` is its own picture's):
+/// `interface/<hash>.png` in the pack, the hash being FNV-1a 64 over the
+/// file's bytes, so it stands for that file alone. None without a pack or the picture; with
+/// `VERA20K_HD_DUMP_INTERFACE=<folder>` a file the pack lacks is then
+/// written there as `<hash>.<extension>`, its own bytes, for the artists.
+pub(crate) fn find_in_pack(
+    file_name: &str,
+    file: &[u8],
+    original: Option<ArtShape>,
+) -> Option<InterfacePicture> {
+    if !crate::render::hd_art::pack_available() {
+        return None;
+    }
+    let dump = std::env::var_os("VERA20K_HD_DUMP_INTERFACE").map(std::path::PathBuf::from);
+    find_in_folder(
+        &crate::render::hd_art::pack_subdir("interface")?,
+        dump.as_deref(),
+        file_name,
+        file,
+        original,
+    )
+}
+
+/// [`find_in_pack`] in the pack's interface folder `folder`, writing a file
+/// it lacks into `dump`.
+fn find_in_folder(
+    folder: &std::path::Path,
+    dump: Option<&std::path::Path>,
+    file_name: &str,
+    file: &[u8],
+    original: Option<ArtShape>,
+) -> Option<InterfacePicture> {
+    let hash = file.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let picture = |stem: String| crate::render::hd_loader::picture_path(folder, &stem);
+    let Ok(bytes) = std::fs::read(picture(format!("{hash:016x}"))) else {
+        if let Some(dump) = dump {
+            let extension = file_name.rsplit_once('.').map_or("bin", |(_, ext)| ext);
+            let _ = std::fs::create_dir_all(dump);
+            let _ = std::fs::write(
+                dump.join(format!("{hash:016x}.{}", extension.to_ascii_lowercase())),
+                file,
+            );
+        }
+        return None;
+    };
+    // Its house pixels, as a picture beside a file marks them: optional.
+    let mask = std::fs::read(picture(format!("{hash:016x}.mask"))).ok();
+    let png = picture_name(file_name);
+    let mask_png = format!("{}.mask.png", stem(file_name));
+    find(file_name, original, PictureSizes::None, true, |name| {
+        if name == png {
+            Some(bytes.as_slice())
+        } else if name == mask_png {
+            mask.as_deref()
+        } else {
+            None
+        }
+    })
+}
+
 /// The game canvas and scale of `picture`: frame count `original`'s when
 /// there is one; canvas `declared` (`PictureSize=`), else `original`'s,
 /// each frame that canvas times one whole scale (1 to
@@ -348,5 +413,48 @@ mod tests {
                     && line.contains("nothing is drawn")),
             "{lines:?}"
         );
+    }
+
+    /// docs/en/hd-art.md "HD interface": the pack's picture of an interface
+    /// file is `<FNV-1a 64 of its bytes>.png` in the pack's interface folder,
+    /// read as the picture beside it is; one the pack lacks is dumped as
+    /// `<hash>.<extension>`, its own bytes.
+    #[test]
+    fn the_pack_picture_of_an_interface_file_is_found_by_its_bytes_hash() {
+        let root = std::env::temp_dir().join(format!("vera-hd-interface-{}", std::process::id()));
+        let (folder, dump) = (root.join("interface"), root.join("dump"));
+        std::fs::create_dir_all(&folder).unwrap();
+        // FNV-1a 64 of "a" (the FNV test vectors).
+        let file = b"a";
+        let shp = shape(2, 1, 2);
+        let good =
+            crate::assets::picture_file::encode_frames(4, 2, &sized(4, 2, 2).frames).unwrap();
+        let read = |file: &[u8]| {
+            find_in_folder(&folder, Some(&dump), "PIPS.SHP", file, shp)
+        };
+        assert!(read(file).is_none(), "no picture yet");
+        assert_eq!(
+            std::fs::read(dump.join("af63dc4c8601ec8c.shp")).unwrap(),
+            file,
+            "dumped as its hash"
+        );
+        std::fs::write(folder.join("af63dc4c8601ec8c.png"), &good).unwrap();
+        let found = read(file).expect("found by the hash of its bytes");
+        assert_eq!((found.scale, found.canvas, found.picture.frames.len()), (2, [2, 1], 2));
+        assert!(found.bytes.mask.is_none(), "no mask beside it");
+        std::fs::write(folder.join("af63dc4c8601ec8c.mask.png"), &good).unwrap();
+        let masked = read(file).expect("found with its mask");
+        assert!(masked.bytes.mask.is_some(), "its house pixels beside it");
+        let _ = std::fs::remove_file(folder.join("af63dc4c8601ec8c.mask.png"));
+        assert!(read(b"b").is_none(), "another file's bytes, another picture");
+        let one = crate::assets::picture_file::encode_frames(4, 2, &sized(4, 2, 1).frames).unwrap();
+        std::fs::write(folder.join("af63dc4c8601ec8c.png"), &one).unwrap();
+        assert!(read(file).is_none(), "a misfit draws the file's own pixels");
+        let _ = crate::rules::art_problems::take();
+        let _ = std::fs::remove_file(folder.join("af63dc4c8601ec8c.png"));
+        let _ = std::fs::remove_file(dump.join("af63dc4c8601ec8c.shp"));
+        for dir in [&folder, &dump, &root] {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }

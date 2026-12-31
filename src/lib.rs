@@ -82,10 +82,20 @@ pub mod web;
 // The touch overlay's transport; its tests run on the host.
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub use vera20k_app_leaf::touch_hud;
+
+// iOS's UIKit touch HUD and safe area (`ios/hud`).
+#[cfg(target_os = "ios")]
+pub(crate) mod ios;
+// HarmonyOS's ArkTS overlay, which plays iOS's (`ohos/app/.../hud`).
+#[cfg(target_env = "ohos")]
+pub use vera20k_app_leaf::ohos_hud;
+// iOS's import of the downloadable resource pack from the missing-game card.
+#[cfg(target_os = "ios")]
+pub(crate) mod ios_pack_import;
 
 // Browser lifecycle protocol module (host-testable in vera20k-app-leaf).
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]

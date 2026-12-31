@@ -19,7 +19,9 @@ pub struct GlyphKey {
     pub font: u16,
     pub coords: u16,
     pub glyph: u16,
-    pub smooth: bool,
+    /// An outline glyph drawn anti-aliased at `size`, off the native pixel
+    /// grid (Noto, [`super::TextEngine::set_noto`]).
+    pub antialiased: bool,
     /// Pixel size in 1/[`SIZE_STEPS`] px.
     pub size: u32,
     /// Horizontal offset in 1/[`SUBPIXEL_STEPS`] px.
@@ -30,7 +32,14 @@ pub struct GlyphKey {
     /// The pen's phase in its native pixel, x in the low four bits and y in
     /// the high four (`super::split_phase`).
     pub phase: u8,
+    /// Drawn smooth at `size` ([`super::TextEngine::set_smooth`]), its width
+    /// squeezed to this share in 1/[`SQUEEZE_STEPS`] (`SQUEEZE_STEPS`: none);
+    /// 0 when drawn in native pixels.
+    pub smooth: u16,
 }
+
+/// Squeeze steps of a smooth glyph's width ([`GlyphKey::smooth`]).
+pub(crate) const SQUEEZE_STEPS: u16 = 1000;
 
 /// Size steps per pixel: the text sizes ([`super::fonts`]) are whole steps,
 /// so GAME.FNT's glyphs draw on whole pixels at 1:1 ([`super::fnt_font`]).
@@ -244,11 +253,12 @@ mod tests {
             font: 0,
             coords: 0,
             glyph,
-            smooth: false,
+            antialiased: false,
             size: 16 * 16,
             subpixel: 0,
             native: 0,
             phase: 0,
+            smooth: 0,
         }
     }
 

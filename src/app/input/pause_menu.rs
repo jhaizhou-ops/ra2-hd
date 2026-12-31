@@ -649,7 +649,7 @@ pub fn open_controls(
     let category = if plan.shows_battle(crate::util::play_profiles::BattleElement::SettingsTabs)
         || saved == Category::GameControls
         || (has_internet_controls && saved == Category::Gameplay)
-        || (cfg!(target_os = "android") && saved == Category::Controls)
+        || (cfg!(native_hud) && saved == Category::Controls)
     {
         saved
     } else {

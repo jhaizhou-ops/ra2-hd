@@ -594,37 +594,6 @@ pub fn paint_chrome(
     out
 }
 
-/// The authored width of each end of the lower strip's frame, which
-/// [`paint_wide_lower_strip`] never stretches.
-const LOWER_STRIP_END_W: f32 = 16.0;
-
-/// A VERA wide page's lower strip: LWSCRNL's (`entry`) two ends at the page's
-/// scale and its middle stretched between them.
-pub fn paint_wide_lower_strip(
-    entry: Option<ChromeAtlasEntry>,
-    strip: RectPx,
-    scale: ShellScale,
-    depth: f32,
-) -> Vec<SpriteInstance> {
-    let mut out = Vec::new();
-    let Some(entry) = entry else {
-        return out;
-    };
-    let end = (LOWER_STRIP_END_W * scale.factor()).round() as i32;
-    let end_u = LOWER_STRIP_END_W / entry.pixel_size[0].max(1.0);
-    let mut push = |x: i32, w: i32, from: f32, part: f32| {
-        let mut slice = entry;
-        slice.uv_origin[0] += entry.uv_size[0] * from;
-        slice.uv_size[0] *= part;
-        let rect = RectPx::new(strip.x + x, strip.y, w, strip.h);
-        push_entry(&mut out, slice, rect, depth);
-    };
-    push(0, end, 0.0, end_u);
-    push(end, strip.w - 2 * end, end_u, 1.0 - 2.0 * end_u);
-    push(strip.w - end, end, 1.0 - end_u, end_u);
-    out
-}
-
 /// `RightPanel__Draw`'s column (`0x0072E450`): the SDTP top cap, the
 /// SDBTNBKGD tile rows with the SDBTNANM frame-10 `overlay` right-aligned
 /// over each when given, and the SDBTM bottom cap's top rows, at `depths`.

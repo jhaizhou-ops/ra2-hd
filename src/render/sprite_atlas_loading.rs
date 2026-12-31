@@ -49,6 +49,9 @@ struct BrowserPictureUpload {
     keys: PreparedPictures,
     worker: Option<(mpsc::Receiver<PreparedPictures>, Instant)>,
     submitted: Option<InFlightBand>,
+    /// HarmonyOS: the batches its decoder thread has yet to send.
+    #[cfg(target_env = "ohos")]
+    in_worker: usize,
 }
 
 impl BrowserPictureUpload {
@@ -72,7 +75,19 @@ impl BrowserPictureUpload {
         let mut drawn = if let Some((worker, started)) = &self.worker {
             match worker.try_recv() {
                 Ok(result) => {
-                    self.worker = None;
+                    #[cfg(target_env = "ohos")]
+                    {
+                        self.in_worker = self.in_worker.saturating_sub(1);
+                        if self.in_worker == 0 {
+                            self.worker = None;
+                        } else if let Some((_, started)) = &mut self.worker {
+                            *started = Instant::now();
+                        }
+                    }
+                    #[cfg(not(target_env = "ohos"))]
+                    {
+                        self.worker = None;
+                    }
                     result
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -109,12 +124,48 @@ impl BrowserPictureUpload {
                 self.worker = Some((receive, Instant::now()));
                 return Ok(false);
             }
+            // HarmonyOS: off the UI thread, which the system watches. Two
+            // threads decode the batches in turn, each batch's files side by
+            // side, so a batch held up by one large file does not stall the
+            // next. Each keeps at most one drawn batch waiting, so the
+            // working set stays four batches.
+            #[cfg(target_env = "ohos")]
+            {
+                let mut groups = std::mem::take(&mut self.batches);
+                groups.push_front(group);
+                self.in_worker = groups.len();
+                let mut lanes = [Vec::new(), Vec::new()];
+                for (index, group) in groups.into_iter().enumerate() {
+                    lanes[index % 2].push(group);
+                }
+                let (send, receive) = mpsc::sync_channel(2);
+                for lane in lanes {
+                    let send = send.clone();
+                    std::thread::Builder::new()
+                        .name("picture-batch".into())
+                        .spawn(move || {
+                            for group in lane {
+                                if send.send(group.draw()).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .map_err(|error| anyhow::anyhow!("cannot start the picture decoder: {error}"))?;
+                }
+                self.worker = Some((receive, Instant::now()));
+                return Ok(false);
+            }
+            #[cfg(not(target_env = "ohos"))]
             group.draw()
         } else {
             atlas.append_pictures(device, queue, batch, std::mem::take(&mut self.keys));
             return Ok(true);
         };
-        self.buffered.coalesce(&mut drawn, self.batches.is_empty());
+        #[cfg(target_env = "ohos")]
+        let last = self.batches.is_empty() && self.in_worker == 0;
+        #[cfg(not(target_env = "ohos"))]
+        let last = self.batches.is_empty();
+        self.buffered.coalesce(&mut drawn, last);
         let submits_textures = !drawn.frames.is_empty();
         atlas.append_pictures(device, queue, batch, drawn);
         if !submits_textures {
@@ -176,6 +227,8 @@ impl PreparedSpriteAtlas {
                 keys: pictures,
                 worker: None,
                 submitted: None,
+                #[cfg(target_env = "ohos")]
+                in_worker: 0,
             })
         };
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]

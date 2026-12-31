@@ -107,7 +107,16 @@ impl FreshMapLoadJob {
             .take()
             .ok_or_else(|| anyhow::anyhow!("fresh-map continuation already consumed"))?;
         log::debug!(target: "vera20k::loading_attempt", "phase_begin {}", continuation.label);
-        match (continuation.run)(services)? {
+        #[cfg(target_env = "ohos")]
+        let (label, began) = (continuation.label, crate::util::time::Instant::now());
+        let step = (continuation.run)(services)?;
+        // HarmonyOS ends an app whose UI thread, which this runs on, stays
+        // away from its event loop for six seconds.
+        #[cfg(target_env = "ohos")]
+        if began.elapsed().as_millis() >= 200 {
+            log::info!("Loading step {label}: {} ms", began.elapsed().as_millis());
+        }
+        match step {
             FreshMapLoadStep::Continue(next) => {
                 self.next = Some(next);
                 Ok(None)

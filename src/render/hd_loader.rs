@@ -32,13 +32,13 @@ pub type Prepare = Box<dyn FnOnce(Vec<u8>) -> Vec<u8> + Send>;
 struct Job {
     key: u64,
     path: PathBuf,
-    size: [u32; 2],
+    sizes: Vec<[u32; 2]>,
     prepare: Option<Prepare>,
 }
 
 impl Job {
     fn run(self) -> Loaded {
-        let rgba = read_picture(&self.path, self.size);
+        let rgba = read_picture(&self.path, &self.sizes);
         Loaded {
             key: self.key,
             rgba: match self.prepare {
@@ -64,15 +64,24 @@ pub fn resolve(path: &Path) -> Option<PathBuf> {
     .map(|(_, path)| path)
 }
 
+/// The pack picture `stem` in `dir`: its file ([`resolve`]), or the `.png`
+/// path when there is none.
+pub fn picture_path(dir: &Path, stem: &str) -> PathBuf {
+    let png = dir.join(format!("{stem}.png"));
+    resolve(&png).unwrap_or(png)
+}
+
 const MAX_HD_PICTURE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The picture named `path` (a PNG, or its WebP twin's first frame, as
-/// [`resolve`] finds it) as RGBA when it is `size` pixels, else `None`.
-pub fn read_picture(path: &Path, size: [u32; 2]) -> Option<Vec<u8>> {
+/// [`resolve`] finds it) as RGBA when it is one of `sizes` pixels, else
+/// `None`; the caller tells which from its length.
+pub fn read_picture(path: &Path, sizes: &[[u32; 2]]) -> Option<Vec<u8>> {
     let bytes =
         crate::util::content_crypt::read_bounded(&resolve(path)?, MAX_HD_PICTURE_BYTES).ok()?;
     let header = crate::assets::picture_file::PictureHeader::read(&bytes).ok()?;
-    if [header.width, header.height] != size {
+    let size = [header.width, header.height];
+    if !sizes.contains(&size) {
         return None;
     }
     decode_picture(&bytes, size)
@@ -117,22 +126,28 @@ impl HdLoader {
         self.in_flight
     }
 
-    /// Read `path` (expected `size` pixels) for `key`.
-    pub fn request(&mut self, key: u64, path: PathBuf, size: [u32; 2]) {
+    /// Read `path` (expected one of `sizes` pixels) for `key`.
+    pub fn request(&mut self, key: u64, path: PathBuf, sizes: &[[u32; 2]]) {
         self.send(Job {
             key,
             path,
-            size,
+            sizes: sizes.to_vec(),
             prepare: None,
         });
     }
 
     /// [`Self::request`], handing the picture to `prepare` on the reader.
-    pub fn request_prepared(&mut self, key: u64, path: PathBuf, size: [u32; 2], prepare: Prepare) {
+    pub fn request_prepared(
+        &mut self,
+        key: u64,
+        path: PathBuf,
+        sizes: &[[u32; 2]],
+        prepare: Prepare,
+    ) {
         self.send(Job {
             key,
             path,
-            size,
+            sizes: sizes.to_vec(),
             prepare: Some(prepare),
         });
     }
@@ -200,7 +215,7 @@ mod tests {
     fn a_missing_picture_comes_back_empty_and_the_count_settles() {
         let mut loader = HdLoader::new("HD test");
         let dir = std::env::temp_dir().join("vera20k-hd-loader-test-missing");
-        loader.request(7, dir.join("0000000000000007.png"), [4, 2]);
+        loader.request(7, dir.join("0000000000000007.png"), &[[4, 2]]);
         assert_eq!(loader.in_flight(), 1);
         let loaded = loop {
             if let Some(loaded) = loader.take() {
@@ -220,10 +235,31 @@ mod tests {
         let path = dir.join("picture.png");
         image::RgbaImage::new(4, 2).save(&path).unwrap();
         assert_eq!(
-            super::read_picture(&path, [4, 2]).map(|rgba| rgba.len()),
+            super::read_picture(&path, &[[4, 2]]).map(|rgba| rgba.len()),
             Some(32)
         );
-        assert!(super::read_picture(&path, [2, 4]).is_none());
+        assert!(super::read_picture(&path, &[[2, 4]]).is_none());
+    }
+
+    #[test]
+    fn a_picture_path_finds_the_webp_twin_and_prefers_the_png() {
+        let dir = crate::assets::asset_manager::test_support::TestDirectory::new("hd-picture-path");
+        std::fs::write(dir.path().join("00000000000000aa.webp"), b"webp").unwrap();
+        std::fs::write(dir.path().join("00000000000000bb.png"), b"png").unwrap();
+        std::fs::write(dir.path().join("00000000000000bb.webp"), b"webp").unwrap();
+        assert_eq!(
+            super::picture_path(dir.path(), "00000000000000aa"),
+            dir.path().join("00000000000000aa.webp")
+        );
+        // The PNG wins where both are; neither: the PNG name, missing.
+        assert_eq!(
+            super::picture_path(dir.path(), "00000000000000bb"),
+            dir.path().join("00000000000000bb.png")
+        );
+        assert_eq!(
+            super::picture_path(dir.path(), "00000000000000cc"),
+            dir.path().join("00000000000000cc.png")
+        );
     }
 
     #[test]
@@ -245,17 +281,17 @@ mod tests {
             Some(dir.path().join("00000000000000aa.webp"))
         );
         assert_eq!(
-            super::read_picture(&png, [2, 1]),
+            super::read_picture(&png, &[[2, 1]]),
             Some(vec![255, 0, 0, 255, 0, 0, 255, 128])
         );
-        assert!(super::read_picture(&png, [1, 2]).is_none());
+        assert!(super::read_picture(&png, &[[1, 2]]).is_none());
         // The PNG wins where both are; neither: nothing.
         assert_eq!(
             super::resolve(&dir.path().join("00000000000000bb.png")),
             Some(dir.path().join("00000000000000bb.png"))
         );
         assert!(super::resolve(&dir.path().join("00000000000000cc.png")).is_none());
-        assert!(super::read_picture(&dir.path().join("00000000000000cc.png"), [2, 1]).is_none());
+        assert!(super::read_picture(&dir.path().join("00000000000000cc.png"), &[[2, 1]]).is_none());
     }
 
     #[test]
@@ -268,8 +304,8 @@ mod tests {
             .unwrap();
         let mut loader = HdLoader::new("HD test");
         let prepare = || -> super::Prepare { Box::new(|rgba| vec![rgba[0]; rgba.len() / 2]) };
-        loader.request_prepared(1, path, [4, 2], prepare());
-        loader.request_prepared(2, dir.join("missing.png"), [4, 2], prepare());
+        loader.request_prepared(1, path, &[[4, 2]], prepare());
+        loader.request_prepared(2, dir.join("missing.png"), &[[4, 2]], prepare());
         let mut back = Vec::new();
         while back.len() < 2 {
             match loader.take() {

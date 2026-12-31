@@ -874,7 +874,7 @@ fn open_watcher_edit(
 /// watchers, and matching keyboard Enter (`Skirmish` or `Listeners`) otherwise.
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 fn touch_chat_target(watching: bool, replay: bool, skirmish_available: bool) -> Option<ChatTarget> {
@@ -896,7 +896,7 @@ fn touch_chat_target(watching: bool, replay: bool, skirmish_available: bool) -> 
 /// way for the line it sends ([`send_line`]). Returns whether the edit opened.
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub fn open_touch_edit(
@@ -931,7 +931,7 @@ pub fn open_touch_edit(
 /// sends the edit.
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1040,8 +1040,8 @@ pub fn backspace(
 }
 
 /// Android: a tap on the message lane while the edit is open sends it, as
-/// Enter does; returns whether it did.
-#[cfg(target_os = "android")]
+/// Enter does; iOS: the soft keyboard's Return. Returns whether it did.
+#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
 pub fn send_touch(
     ctx: &mut MessageCtx<'_>,
     session: &mut MatchSession,

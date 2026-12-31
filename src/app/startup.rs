@@ -81,6 +81,8 @@ pub enum Action {
     OpenGameFolder,
     /// Start again, which looks for the game anew (`app_bundle`).
     TryAgain,
+    /// Start the game again on the imported files (the macOS app).
+    RestartAfterImport,
 }
 
 impl Action {

@@ -216,7 +216,7 @@ pub(crate) fn install_world_presentation(
     // or the original sidebar and command bar, for the whole battle, so the
     // layout never changes under the player. The overlay's battlefield fills
     // the window; the original keeps the Options page's shape.
-    #[cfg(target_os = "android")]
+    #[cfg(native_hud)]
     {
         crate::touch_hud::set_enabled(settings.touch_controls());
         crate::app::App::sync_zoom_pass(platform, renderer, settings);
@@ -1682,6 +1682,10 @@ fn finish_installed_scenario_startup(
             .mark_gameplay_scenario_return_pending();
     }
     log::info!("Transitioned to InGame after scenario installation");
+    // What loading read of the game files is some 340 MiB, too much
+    // to hold until the next drop (`render::gpu`'s memory watch).
+    #[cfg(target_env = "ohos")]
+    crate::assets::mix_archive::mapped_pages::release();
 }
 
 /// Clears the rejected startup state and presents the startup-rejected result

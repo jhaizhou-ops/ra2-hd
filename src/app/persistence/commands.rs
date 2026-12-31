@@ -523,6 +523,76 @@ pub(crate) fn poll_autosave(
     {
         return;
     }
+    write_autosave(
+        platform,
+        renderer,
+        screen,
+        match_state,
+        persistence,
+        settings,
+        audio,
+        diag,
+        process_assets,
+        frame,
+    );
+}
+
+/// Save an offline match as the app leaves the screen, whatever the autosave
+/// option says: the system may end it there without another word. A match that
+/// has not moved since its last autosave is not written again.
+#[cfg(target_env = "ohos")]
+pub(crate) fn autosave_before_background(
+    platform: &crate::app::PlatformState,
+    renderer: &crate::app::renderer_state::RendererState,
+    screen: &crate::ui::game_screen::GameScreen,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    persistence: &mut super::PersistenceState,
+    settings: &super::options_profile::RetailOptionsProfile,
+    audio: &crate::app::audio_runtime::AppAudioRuntime,
+    diag: &crate::app::diagnostics::state::DiagnosticsState,
+    process_assets: &crate::app::process_assets::ProcessAssets,
+) {
+    let frame = match_state
+        .sim_runtime
+        .runtime()
+        .map(|runtime| runtime.simulation.session().binary_frame());
+    if *screen != crate::ui::game_screen::GameScreen::InGame
+        || match_state.choosing_dropship_loadout()
+        || !persistence
+            .autosave
+            .advanced(match_state.session_mode().is_single_player(), frame)
+    {
+        return;
+    }
+    let began = crate::util::time::Instant::now();
+    write_autosave(
+        platform,
+        renderer,
+        screen,
+        match_state,
+        persistence,
+        settings,
+        audio,
+        diag,
+        process_assets,
+        frame,
+    );
+    log::info!("Autosave before the background: {} ms", began.elapsed().as_millis());
+}
+
+/// Write the running match over the previous autosave.
+fn write_autosave(
+    platform: &crate::app::PlatformState,
+    renderer: &crate::app::renderer_state::RendererState,
+    screen: &crate::ui::game_screen::GameScreen,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    persistence: &mut super::PersistenceState,
+    settings: &super::options_profile::RetailOptionsProfile,
+    audio: &crate::app::audio_runtime::AppAudioRuntime,
+    diag: &crate::app::diagnostics::state::DiagnosticsState,
+    process_assets: &crate::app::process_assets::ProcessAssets,
+    frame: Option<u32>,
+) {
     let map = match_state
         .sim_runtime
         .runtime()
@@ -551,6 +621,10 @@ pub(crate) fn poll_autosave(
 
 /// Called before ordinary frame service; the retained browser owns failure UI.
 pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
+    #[cfg(target_env = "ohos")]
+    if state.preparing_load.is_some() {
+        return Some(pump_preparing_load(state));
+    }
     let mut pending = state.persistence.pending_load.take()?;
     let Some(path) = pending.advance(|| {
         let rules_source = crate::app::shell_rules::RulesSource::of(
@@ -588,7 +662,80 @@ pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
     };
     let from_menu = *state.frontend.chrome.screen() == crate::ui::game_screen::GameScreen::MainMenu;
     let from_browser = state.match_state.menus.saved_game_browser().is_some();
-    let result = restore_save_file(state, path);
+    let path = path.to_path_buf();
+    #[cfg(target_env = "ohos")]
+    let result = match prepare_save_file(state, &path, true) {
+        Ok((prepared, _)) if prepared.atlas_pending() => {
+            // The request stays presented, so input and the sim keep waiting.
+            state.persistence.pending_load = Some(pending);
+            state.preparing_load = Some(PreparingSavedLoad {
+                prepared,
+                path,
+                from_menu,
+                from_browser,
+            });
+            state.platform.window.request_redraw();
+            return Some(false);
+        }
+        Ok((prepared, from_menu)) => {
+            commit_save_file(state, &path, prepared, from_menu);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
+    #[cfg(not(target_env = "ohos"))]
+    let result = restore_save_file(state, &path);
+    finish_pumped_load(state, &path, from_menu, from_browser, result);
+    Some(false)
+}
+
+/// HarmonyOS: a prepared save whose sprite atlas draws between frames, with
+/// where the load began. The system closes an app whose main thread stands
+/// still for 6 s, which drawing the atlas in one go does.
+#[cfg(target_env = "ohos")]
+pub(crate) struct PreparingSavedLoad {
+    prepared: crate::app::persistence::PreparedSavedGame,
+    path: PathBuf,
+    from_menu: bool,
+    from_browser: bool,
+}
+
+/// One step of the prepared save's atlas; the save commits once it is done.
+#[cfg(target_env = "ohos")]
+fn pump_preparing_load(state: &mut AppState) -> bool {
+    let Some(mut load) = state.preparing_load.take() else {
+        return false;
+    };
+    let result = match load
+        .prepared
+        .poll_atlas(&state.renderer.gpu, &state.renderer.batch_renderer)
+    {
+        Ok(false) => {
+            state.preparing_load = Some(load);
+            state.platform.window.request_redraw();
+            return false;
+        }
+        Ok(true) => {
+            commit_save_file(state, &load.path, load.prepared, load.from_menu);
+            Ok(())
+        }
+        Err(error) => Err(crate::app::persistence::PreparedLoadError::Resources(
+            format!("{error:#}"),
+        )),
+    };
+    state.persistence.pending_load = None;
+    finish_pumped_load(state, &load.path, load.from_menu, load.from_browser, result);
+    false
+}
+
+/// The pumped load's outcome, shown on the route it began from.
+fn finish_pumped_load(
+    state: &mut AppState,
+    path: &Path,
+    from_menu: bool,
+    from_browser: bool,
+    result: Result<(), crate::app::persistence::PreparedLoadError>,
+) {
     let loaded = result.is_ok();
     if from_menu {
         crate::app::shell_load_saved_game::finish_load_saved_game_from_menu(
@@ -658,7 +805,6 @@ pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
         );
     }
     state.platform.window.request_redraw();
-    Some(false)
 }
 
 /// Both browser routes prepare the saved world's own resources, then publish
@@ -696,6 +842,21 @@ fn restore_save_file(
     state: &mut AppState,
     path: &Path,
 ) -> Result<(), crate::app::persistence::PreparedLoadError> {
+    let (prepared, from_menu) = prepare_save_file(state, path, false)?;
+    commit_save_file(state, path, prepared, from_menu);
+    Ok(())
+}
+
+/// Reads the save and builds its world and art without touching the live
+/// match; `yielding` leaves a HarmonyOS sprite atlas to draw between frames.
+fn prepare_save_file(
+    state: &mut AppState,
+    path: &Path,
+    yielding: bool,
+) -> Result<
+    (crate::app::persistence::PreparedSavedGame, bool),
+    crate::app::persistence::PreparedLoadError,
+> {
     // A network game offers no load; one peer swapping its world mid-match
     // would leave the others' lockstep.
     if state.match_state.live_network.is_some() {
@@ -755,6 +916,7 @@ fn restore_save_file(
                 .match_presentation
                 .in_game_options()
                 .detail_level,
+            yielding,
         )?;
         #[cfg(target_os = "horizon")]
         let prepared = {
@@ -779,9 +941,17 @@ fn restore_save_file(
     // Every recoverable outcome returns this exact process manager. Its save
     // preparation guard has already restored outgoing lookup order on error.
     state.process_assets.return_from_loading(assets);
-    let prepared = prepared?;
+    Ok((prepared?, from_menu))
+}
+
+/// Publishes a prepared save as the live match.
+fn commit_save_file(
+    state: &mut AppState,
+    path: &Path,
+    prepared: crate::app::persistence::PreparedSavedGame,
+    from_menu: bool,
+) {
     crate::app::match_runtime::restore::commit_prepared_load(state, path, prepared, from_menu);
-    Ok(())
 }
 
 /// Main52E619 initializes the stock Scenario/Main streams after loading

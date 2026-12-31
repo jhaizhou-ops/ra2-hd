@@ -6,6 +6,16 @@
 
 use std::path::{Path, PathBuf};
 
+/// Active Yuri's Revenge requires both masters, in this order.
+pub const MASTER_ARCHIVES: [&str; 2] = ["ra2md.mix", "ra2.mix"];
+
+/// Whether `dir` is a Yuri's Revenge install folder: it holds both master
+/// archives, however the install spells their case. A folder chooser checks
+/// this before any archive is opened.
+pub fn holds_master_archives(dir: &Path) -> bool {
+    MASTER_ARCHIVES.iter().all(|name| find(dir, name).is_some())
+}
+
 /// The entry in `directory` whose name equals `name`, ignoring ASCII case.
 /// A case-sensitive file system can hold several spellings: the first in byte
 /// order wins, whatever order the directory lists them in.

@@ -77,7 +77,7 @@ pub fn choose_map_search_ime_area(
 use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::BitFont;
 use crate::render::hud_paint::Material;
-use crate::render::movie_backdrop::{WidePage, beside_panel};
+use crate::render::movie_backdrop::{WidePage, picture_area};
 use crate::render::shell_text::ShellTextDraw;
 use crate::render::shell_transition_pass::ShellRenderTarget;
 use crate::render::skirmish_shell_chrome::SkirmishShellChromeAtlas;
@@ -1179,7 +1179,7 @@ pub fn render_skirmish_shell_to_target(
                 _ => &atlas.wide_shell_background,
             };
             let picture = atlas.wide_pictures.get(gpu, batch, shown_page);
-            let area = beside_panel(layout.right_panel.top.x, layout.scale);
+            let area = picture_area(layout.scale);
             let blurred = blurred.as_ref();
             picture
                 .map(|picture| (picture, area))
@@ -1198,11 +1198,14 @@ pub fn render_skirmish_shell_to_target(
         .create_instance_buffer(&renderer.gpu, &cursor_instances);
     let zoom_buffers = zoom.as_ref().map(|zoom| zoom.buffers(renderer));
     // Default-cursor frame-0 texture, borrowed for the duration of the pass.
-    let cursor_texture = match_presentation
-        .shell_cursor()
-        .and_then(|cursor| cursor.get(crate::app::types::CursorId::Default))
-        .and_then(|sequence| sequence.frames.first())
-        .map(|frame| &frame.texture);
+    let cursor_texture = match_presentation.shell_cursor().and_then(|cursor| {
+        cursor.texture(
+            &renderer.gpu,
+            &renderer.batch_renderer,
+            crate::app::types::CursorId::Default,
+            0,
+        )
+    });
 
     // A game room's Choose Map is one of the online client's screens.
     let smooth_art = settings.draws_smooth_online_menus(shell_layout.native_controls())

@@ -297,7 +297,7 @@ pub(crate) fn local_side_name<'a>(
 /// The touch HUD's palette name for the local player's side. Custom or
 /// unknown sides fall back to the allied palette, like the HUD itself.
 #[cfg(any(
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub(crate) fn touch_hud_side(
@@ -1917,6 +1917,40 @@ pub(crate) fn begin_main_pass<'a>(
 }
 
 pub(crate) use crate::render::main_pass::begin_main_load_pass;
+
+/// Screen-fixed UI pass after all world depth operations have finished.
+/// Keeps the depth attachment slot for pipeline compatibility, while clearing
+/// on-chip tile depth and discarding it on store so TBDR GPUs (Adreno) pay
+/// zero DRAM depth bandwidth.
+pub(crate) fn begin_main_ui_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &'a wgpu::TextureView,
+    depth_view: &'a wgpu::TextureView,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Main Pass (screen-fixed UI)"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            stencil_ops: None,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(crate::render::native_z::STORED_DEPTH_CLEAR),
+                store: wgpu::StoreOp::Discard,
+            }),
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
 
 #[cfg(all(test, tests_app_presentation))]
 mod tests {

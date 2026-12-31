@@ -26,9 +26,28 @@ pub(crate) trait RunHost {
     fn event_loop(&self) -> Option<&ActiveEventLoop>;
 }
 
+/// End the event loop for a quit the game asks for. iOS ignores
+/// `ActiveEventLoop::exit` (winit: an iOS app cannot quit gracefully), so
+/// there the quit is also kept for [`take_ios_quit`], and the app ends the
+/// process itself once the turn is over.
+pub(crate) fn quit(event_loop: &ActiveEventLoop) {
+    event_loop.exit();
+    #[cfg(target_os = "ios")]
+    IOS_QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "ios")]
+static IOS_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// iOS: whether the game asked to quit ([`quit`]).
+#[cfg(target_os = "ios")]
+pub(crate) fn take_ios_quit() -> bool {
+    IOS_QUIT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl RunHost for ActiveEventLoop {
     fn exit(&self) {
-        ActiveEventLoop::exit(self);
+        quit(self);
     }
 
     fn event_loop(&self) -> Option<&ActiveEventLoop> {
@@ -122,7 +141,7 @@ impl App {
                         .shared_cell_dummy
                         .guard_canonical_writes(),
                 );
-                app.state = Some(*state);
+                app.state = Some(state);
             }
             InitializationStep::Pending(_) => {
                 bail!("headless initialization stayed pending");

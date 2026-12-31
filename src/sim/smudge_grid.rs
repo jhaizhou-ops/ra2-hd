@@ -173,6 +173,12 @@ impl SmudgeGrid {
         self.height
     }
 
+    /// Monotonic revision pair `(cells, objects)` bumped whenever smudges change.
+    #[inline]
+    pub fn revision(&self) -> (u64, u64) {
+        (self.cells.revision(), self.objects.revision())
+    }
+
     pub fn objects(&self) -> impl Iterator<Item = (u64, &SmudgeObject)> {
         self.objects.iter().map(|(&id, object)| (id, object))
     }

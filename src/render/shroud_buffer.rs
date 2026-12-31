@@ -87,6 +87,8 @@ pub struct KeptPlane {
     options: FogDrawOptions,
     fog_strength_milli: u32,
     epoch: u64,
+    /// Whether the plane was read interpolated (`ShroudBuffer::set_smooth_a`).
+    smooth: bool,
 }
 
 impl KeptPlane {
@@ -1174,6 +1176,9 @@ pub struct ShroudBuffer {
     /// Translucent-fog policy, expressed as the fraction of native A darkening
     /// that survives; this source's own value keeps native fixtures intact.
     fog_strength_milli: u32,
+    /// VERA-only (docs/en/hd-art.md "Smooth shroud"): readers interpolate
+    /// the plane between its pixels' centres ([`Self::set_smooth_a`]).
+    smooth_a: bool,
     /// What the plane holds: the blits of the last composition.
     drawn_blits: Vec<CellBlits>,
     /// The next rebuild's blits, allocated once.
@@ -1344,6 +1349,7 @@ impl ShroudBuffer {
             map_height,
             lut,
             fog_strength_milli: FOG_STRENGTH_MILLI,
+            smooth_a: false,
             drawn_blits: Vec::new(),
             next_blits: Vec::new(),
             alpha_shapes: Vec::new(),
@@ -1361,6 +1367,18 @@ impl ShroudBuffer {
             self.fog_strength_milli = strength;
             self.mark_stale();
             self.generation += 1;
+            self.write_source_uniform(queue);
+        }
+    }
+
+    /// VERA-only (docs/en/hd-art.md "Smooth shroud"): while HD art zooms in,
+    /// the world blitters read the plane interpolated between its pixels'
+    /// centres at each target pixel, so shroud and fog edges shade at the
+    /// window's pixels instead of in whole game pixels. Off, each target
+    /// pixel reads its game pixel's A.
+    pub fn set_smooth_a(&mut self, queue: &wgpu::Queue, on: bool) {
+        if self.smooth_a != on {
+            self.smooth_a = on;
             self.write_source_uniform(queue);
         }
     }
@@ -1502,11 +1520,17 @@ impl ShroudBuffer {
             && cam_x_r == self.last_cam_x
             && cam_y_r == self.last_cam_y
             && (zoom - self.last_zoom).abs() < 1e-6;
-        let reuse_blits = same_view && fog.view_generation() == self.last_fog_gen;
+        // The units' own light moves with them, apart from the owner's plane.
+        let fog_gen = if self.smooth_enabled(fog_options) {
+            fog.view_generation()
+        } else {
+            fog.effective_view_generation(Some(owner))
+        };
+        let reuse_blits = same_view && fog_gen == self.last_fog_gen;
         if reuse_blits && !advancing {
             return false;
         }
-        self.last_fog_gen = fog.view_generation();
+        self.last_fog_gen = fog_gen;
         self.last_owner = Some(owner);
         self.last_fog_options = fog_options;
         self.last_cam_x = cam_x_r;
@@ -1592,10 +1616,15 @@ impl ShroudBuffer {
         queue.write_buffer(
             &self.source_uniform,
             0,
-            bytemuck::bytes_of(&PlaneUniform {
-                origin,
-                scale: self.layout.scale,
-                fog_strength_milli: self.fog_strength_milli,
+            bytemuck::bytes_of(&SourceUniform {
+                plane: PlaneUniform {
+                    origin,
+                    scale: self.layout.scale,
+                    fog_strength_milli: self.fog_strength_milli,
+                },
+                mist_drift: mist_drift(self.mist_step),
+                smooth_a: u32::from(self.smooth_a),
+                _pad: [0; 3],
             }),
         );
     }
@@ -1806,11 +1835,25 @@ impl ShroudBuffer {
         kept.options = self.last_fog_options;
         kept.fog_strength_milli = self.fog_strength_milli;
         kept.epoch = self.epoch;
+        kept.smooth = self.smooth_a;
+    }
+
+    /// Whether the plane is read interpolated ([`Self::set_smooth_a`]): a
+    /// pixel's A then also depends on its neighbours'.
+    pub fn smooth_a(&self) -> bool {
+        self.smooth_a
     }
 
     /// Whether every pixel in the world rect `area` (left, top, right,
     /// bottom) still has the light and mist it had when `kept` was recorded.
     pub fn shows_kept(&self, kept: &KeptPlane, area: [i32; 4]) -> bool {
+        // Read interpolated, a pixel's A is its neighbours' too.
+        let [left, top, right, bottom] = area;
+        let area = if self.smooth_a {
+            [left - 1, top - 1, right + 1, bottom + 1]
+        } else {
+            area
+        };
         let frames = if self.last_fog_options.fog_of_war {
             &self.fog_frames
         } else {
@@ -1832,6 +1875,7 @@ impl ShroudBuffer {
         self.layout.scale == 1.0
             && !self.redraw_required
             && kept.epoch == self.epoch
+            && kept.smooth == self.smooth_a
             && kept.options == self.last_fog_options
             && kept.fog_strength_milli == self.fog_strength_milli
             && blits_over(area, canvas, &kept.blits, kept.origin).eq(blits_over(
@@ -2344,6 +2388,9 @@ struct PlaneUniform {
 struct SourceUniform {
     plane: PlaneUniform,
     mist_drift: [f32; 4],
+    /// 1: readers interpolate the plane (`ShroudBuffer::set_smooth_a`).
+    smooth_a: u32,
+    _pad: [u32; 3],
 }
 
 fn source_uniform(
@@ -2361,6 +2408,8 @@ fn source_uniform(
                 fog_strength_milli,
             },
             mist_drift: [0.0; 4],
+            smooth_a: 0,
+            _pad: [0; 3],
         }),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     })

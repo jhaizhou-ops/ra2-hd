@@ -239,6 +239,7 @@ pub fn draw_battlefield(
     if let (Some(texture), Some((buffer, count))) = (
         software_cursor.and_then(|draw| {
             crate::app::presentation::ui_overlays::software_cursor_texture(
+                renderer,
                 &match_state.match_presentation,
                 draw,
             )

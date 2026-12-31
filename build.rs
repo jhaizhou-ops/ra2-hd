@@ -28,6 +28,9 @@ fn main() {
     if target_os == "windows" {
         embed_windows_resources();
     }
+    if target_os == "ios" {
+        ios_hud();
+    }
     // The sprite atlas's picture pages within a byte budget, frames read
     // again when drawn (`render/sprite_atlas_budget.rs`): a browser tab and
     // a phone end the game near a memory limit, and a match keeps showing
@@ -36,7 +39,12 @@ fn main() {
     let browser = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32")
         && target_os == "unknown"
         && std::env::var_os("CARGO_FEATURE_WASM").is_some();
-    if browser || target_os == "android" || target_os == "horizon" {
+    if browser
+        || target_os == "android"
+        || target_os == "ios"
+        || target_os == "horizon"
+        || target_env == "ohos"
+    {
         println!("cargo::rustc-cfg=picture_budget");
     }
 }
@@ -167,16 +175,14 @@ fn embed_windows_resources() {
 fn embed_windows_resources() {}
 
 fn game_stack_link_arg(target_os: &str, target_env: &str) -> Option<String> {
-    if target_os != "windows" {
-        return None;
-    }
-
     // Startup retains large App/AppState values across the event-loop and
-    // rules-loading calls. Reserve 8 MiB without raising initial commitment.
+    // rules-loading calls. Reserve 8 MiB without raising initial commitment:
+    // Windows and iOS devices give the main thread 1 MiB otherwise.
     const RESERVE_BYTES: usize = 8 * 1024 * 1024;
-    match target_env {
-        "msvc" => Some(format!("/STACK:{RESERVE_BYTES}")),
-        "gnu" => Some(format!("-Wl,--stack,{RESERVE_BYTES}")),
+    match (target_os, target_env) {
+        ("windows", "msvc") => Some(format!("/STACK:{RESERVE_BYTES}")),
+        ("windows", "gnu") => Some(format!("-Wl,--stack,{RESERVE_BYTES}")),
+        ("ios", _) => Some(format!("-Wl,-stack_size,{RESERVE_BYTES:#x}")),
         _ => None,
     }
 }
@@ -202,9 +208,70 @@ mod tests {
     }
 
     #[test]
+    fn ios_devices_get_the_same_reserve_as_desktop() {
+        assert_eq!(
+            game_stack_link_arg("ios", "").as_deref(),
+            Some("-Wl,-stack_size,0x800000")
+        );
+    }
+
+    #[test]
     fn other_targets_do_not_receive_windows_linker_options() {
         for (os, environment) in [("linux", "gnu"), ("macos", ""), ("windows", "")] {
             assert_eq!(game_stack_link_arg(os, environment), None);
         }
     }
+}
+
+/// iOS's touch HUD is UIKit in Swift (`ios/hud`): compile it into a static
+/// library for this target and link it, with the Swift runtime the OS ships.
+fn ios_hud() {
+    const DIRECTORY: &str = "ios/hud";
+    println!("cargo::rerun-if-changed={DIRECTORY}");
+    println!("cargo::rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
+    // The SDK the HUD is built against follows the chosen Xcode (tools/ios_app.py).
+    println!("cargo::rerun-if-env-changed=DEVELOPER_DIR");
+    let target = std::env::var("TARGET").expect("Cargo sets TARGET");
+    let simulator = target.ends_with("-sim");
+    let sdk = if simulator { "iphonesimulator" } else { "iphoneos" };
+    let min_os = std::env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "16.0".into());
+    let swift_target = format!(
+        "arm64-apple-ios{min_os}{}",
+        if simulator { "-simulator" } else { "" }
+    );
+    let mut sources: Vec<_> = std::fs::read_dir(DIRECTORY)
+        .expect("read ios/hud")
+        .map(|entry| entry.expect("read ios/hud entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "swift"))
+        .collect();
+    sources.sort();
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let status = std::process::Command::new("xcrun")
+        .args(["-sdk", sdk, "swiftc", "-emit-library", "-static", "-parse-as-library"])
+        .args(["-module-name", "VeraHud", "-O", "-target", &swift_target])
+        .args(["-import-objc-header", &format!("{DIRECTORY}/VeraBridge.h")])
+        .args(&sources)
+        .arg("-o")
+        .arg(out.join("libVeraHud.a"))
+        .status()
+        .expect("run swiftc");
+    assert!(status.success(), "swiftc failed for {DIRECTORY}");
+    let sdk_path = std::process::Command::new("xcrun")
+        .args(["-sdk", sdk, "--show-sdk-path"])
+        .output()
+        .expect("run xcrun --show-sdk-path");
+    let sdk_path = String::from_utf8(sdk_path.stdout).expect("SDK path is UTF-8");
+    let toolchain = std::process::Command::new("xcrun")
+        .args(["-sdk", sdk, "--find", "swiftc"])
+        .output()
+        .expect("run xcrun --find swiftc");
+    let swiftc = std::path::PathBuf::from(String::from_utf8(toolchain.stdout).expect("UTF-8").trim());
+    // The compatibility shims sit beside the toolchain; the runtime is the OS's.
+    let shims = swiftc.parent().and_then(|bin| bin.parent()).map(|usr| usr.join("lib/swift").join(sdk));
+    println!("cargo::rustc-link-search=native={}", out.display());
+    println!("cargo::rustc-link-search=native={}/usr/lib/swift", sdk_path.trim());
+    if let Some(shims) = shims {
+        println!("cargo::rustc-link-search=native={}", shims.display());
+    }
+    println!("cargo::rustc-link-lib=static=VeraHud");
 }

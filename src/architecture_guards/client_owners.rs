@@ -518,6 +518,7 @@ const KEPT_STATICS: &[(&str, &str, usize, Why)] = &[
     ("app/input/chrome_input.rs", "Atomic*", 1, SERIAL),
     ("app/input/cursor.rs", "OnceLock", 1, PROCESS_INPUT),
     ("app/input/hotkeys/catalog.rs", "OnceLock", 1, BUILT_ONCE),
+    ("app/mac_pack_import.rs", "Atomic*", 2, NO_RECEIVER),
     ("app/match_hold.rs", "OnceLock", 1, PROCESS_INPUT),
     ("app/match_runtime/frame_pacer.rs", "OnceLock", 1, PROCESS_INPUT),
     ("app/persistence/startup_backend.rs", "Atomic*", 1, PANIC_HOOK),

@@ -628,6 +628,12 @@ impl ClientRadarEvents {
         }
     }
 
+    /// Whether any radar event ring is currently active or awaiting erase.
+    #[inline]
+    pub(crate) fn has_live_activity(&self) -> bool {
+        !self.events.is_empty() || !self.erased_outlines.is_empty()
+    }
+
     /// The cell of the newest live base- or harvester-under-attack event:
     /// what the browser touch HUD points to when it is off the screen.
     pub fn newest_attack_cell(&self) -> Option<(u16, u16)> {

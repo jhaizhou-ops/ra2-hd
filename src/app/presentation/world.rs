@@ -115,14 +115,14 @@ impl<'a> PresentationMatch<'a> {
         frame: crate::ui::sidebar::SidebarFrame,
     ) -> Option<crate::ui::sidebar::Rect> {
         #[cfg(any(
-            target_os = "android",
+            native_hud,
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         ))]
         {
             self.match_presentation.radar_aperture(frame)
         }
         #[cfg(not(any(
-            target_os = "android",
+            native_hud,
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         )))]
         {

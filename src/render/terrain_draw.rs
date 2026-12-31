@@ -492,6 +492,9 @@ pub struct TerrainRendererBuild {
     dependencies: std::sync::Arc<TerrainRenderDependencies>,
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     handle: Option<std::thread::JoinHandle<TerrainDrawRenderer>>,
+    /// The renderer [`Self::wait`] already took off the worker.
+    #[cfg(target_os = "ios")]
+    built: Option<TerrainDrawRenderer>,
 }
 
 impl TerrainRendererBuild {
@@ -517,10 +520,29 @@ impl TerrainRendererBuild {
             dependencies,
             #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
             handle,
+            #[cfg(target_os = "ios")]
+            built: None,
         }
     }
 
+    /// Blocks until the renderer is built, so [`Self::finish`] returns at once.
+    #[cfg(target_os = "ios")]
+    pub fn wait(&mut self) {
+        self.built = Some(match self.handle.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(renderer)) => renderer,
+            Some(Err(_)) => {
+                log::error!("Terrain pipeline worker panicked; rebuilding the terrain renderer");
+                self.dependencies.build_complete()
+            }
+            None => self.dependencies.build_complete(),
+        });
+    }
+
     pub fn finish(self) -> TerrainDrawRenderer {
+        #[cfg(target_os = "ios")]
+        if let Some(renderer) = self.built {
+            return renderer;
+        }
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         if let Some(handle) = self.handle {
             match handle.join() {
@@ -2622,6 +2644,12 @@ mod webgl_shader_tests {
                 assert!(
                     !glsl.contains("webgl_"),
                     "{name} {}: WebGL reserves webgl_ names",
+                    entry.name
+                );
+                // naga writes textureGather as it is; GLSL ES 3.00 has none.
+                assert!(
+                    !glsl.contains("textureGather"),
+                    "{name} {}: GLSL ES 3.00 has no textureGather",
                     entry.name
                 );
             }

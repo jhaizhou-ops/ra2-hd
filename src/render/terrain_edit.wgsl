@@ -37,8 +37,11 @@ fn own_pixel(input: VertexOutput, shadow: bool) -> AdmittedPixel {
     // next, the object's own shadow or the tree behind it, and leave a line of
     // bare ground. It clears the index instead of discarding: a second discard
     // here makes optimizing FXC stop with an internal error (terrain_depth.wgsl).
-    if source_cover() {
-        index = select(0u, max(index, 1u), cover_texel(input.uv, shadow).a >= 0.5);
+    if (shadow && source_own_shadows()) || (!shadow && source_cover()) {
+        index = select(0u, lit_index(input.uv), cover_texel(input.uv, shadow).a >= 0.5);
+    } else if shadow && smooth_shadows() {
+        // VERA's smooth shadows (`shadow_covers`): a shadow's stencil only.
+        index = select(0u, 1u, shadow_covers(input.uv, true));
     }
     // Native compressed zero runs advance both destinations without touching
     // either one. The source index owns this stencil, including black colors.

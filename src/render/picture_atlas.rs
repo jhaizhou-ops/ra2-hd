@@ -992,7 +992,7 @@ impl PictureSources {
             })
             .collect();
         let started = crate::util::time::Instant::now();
-        let decoded = crate::sim::parallel::map(&files, |((file, _), bytes, decl)| {
+        let decoded = crate::sim::parallel::map_wide(&files, |((file, _), bytes, decl)| {
             decode_file(file, bytes.clone(), decl, asset_manager)
         });
         if !files.is_empty() {
@@ -1120,6 +1120,55 @@ pub fn building_render_bounds(
     bounds
 }
 
+/// One building picture located on the calling thread, to decode for its
+/// bounds on another ([`deferred_building_bounds`]).
+#[cfg(target_env = "ohos")]
+pub struct LocatedPicture {
+    source: PictureSource,
+    file: String,
+    bytes: PictureBytes,
+}
+
+/// Find `source`'s file and mask without decoding them.
+#[cfg(target_env = "ohos")]
+pub fn locate_picture(
+    source: &PictureSource,
+    art: &crate::rules::art_data::ArtRegistry,
+    asset_manager: &crate::assets::asset_manager::AssetManager,
+    theater_name: &str,
+) -> Option<LocatedPicture> {
+    let (file, bytes) = locate_source(source, art, asset_manager, theater_name)?;
+    Some(LocatedPicture {
+        source: source.clone(),
+        bytes: picture_bytes(&file, bytes, asset_manager),
+        file,
+    })
+}
+
+/// [`PictureSources::building_bounds`] of pictures [`locate_picture`] found,
+/// on any thread: HarmonyOS measures a new building there instead of on its
+/// UI thread, while the match plays.
+#[cfg(target_env = "ohos")]
+pub fn deferred_building_bounds(
+    body: Option<&LocatedPicture>,
+    buildup: Option<&LocatedPicture>,
+    bib: Option<&LocatedPicture>,
+) -> [i32; 4] {
+    let decode = |located: &LocatedPicture| -> Option<std::sync::Arc<GamePictureFrames>> {
+        let canvas = located.source.decl.size.map(|size| size.map(i32::unsigned_abs));
+        let decoded: DecodedFile = GamePictureFrames::stream(located.bytes.clone(), canvas)
+            .map(std::sync::Arc::new)
+            .map_err(std::sync::Arc::new);
+        report_decoded(&located.source, &located.file, &decoded)
+    };
+    let Some(body) = body.and_then(decode) else {
+        return [0; 4];
+    };
+    let buildup = buildup.and_then(decode);
+    let bib = bib.and_then(decode);
+    building_render_bounds(&body, buildup.as_deref(), bib.as_deref())
+}
+
 /// The file `source` loads in `theater_name`; None when no candidate file is
 /// there.
 pub fn picture_file(
@@ -1179,6 +1228,22 @@ fn picture_bytes(
     })
     .map(|(_, mask)| mask);
     PictureBytes { picture, mask }
+}
+
+/// What the picture budget draws `file`'s frames again from once their page
+/// is emptied (`sprite_atlas_budget.rs`): its bytes and mask, and its canvas.
+#[cfg(picture_budget)]
+pub(crate) fn redraw_source(
+    file: &PictureFile,
+    source: &PictureSource,
+    asset_manager: &crate::assets::asset_manager::AssetManager,
+) -> Option<(PictureFile, PictureBytes, Option<[u32; 2]>)> {
+    let bytes = asset_manager.get_shared(&file.0)?;
+    Some((
+        file.clone(),
+        picture_bytes(&file.0, bytes, asset_manager),
+        source.decl.size.map(|s| s.map(i32::unsigned_abs)),
+    ))
 }
 
 /// Log `source`'s picture `file` as decoded, or why it cannot be drawn, as

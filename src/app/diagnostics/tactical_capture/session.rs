@@ -136,6 +136,7 @@ pub struct TacticalCaptureSession {
 
 impl TacticalCaptureSession {
     pub fn new(request: TacticalCaptureRequest) -> Self {
+        crate::render::hd_switch::set_capture();
         let controller = if request.map_profile().is_some() {
             CaptureController::Map(Box::default())
         } else {

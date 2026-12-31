@@ -937,7 +937,10 @@ impl SimWorker {
             .name("simulation".into())
             // The main thread's size: a tick recurses as deep there.
             .stack_size(crate::util::GAME_STACK_BYTES)
-            .spawn(move || run_jobs(&job_queue, &send_back))
+            .spawn(move || {
+                crate::util::thread_priority::raise_calling_thread();
+                run_jobs(&job_queue, &send_back);
+            })
             .expect("start the simulation thread");
         Self { jobs, returned }
     }

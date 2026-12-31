@@ -1,5 +1,5 @@
 //! Winit exposes `modifier_supplement` only on its desktop backends, so the
-//! browser and Android builds use this shim instead. Both supply a logical key
+//! browser, Android and iOS builds use this shim instead. Each supplies a logical key
 //! plus a physical code; lowercase letters and recover the digit shortcuts from
 //! their physical row even while Shift is held.
 //! Residual: shifted punctuation on non-US layouts needs platform layout data,

@@ -52,7 +52,15 @@ serde_json = { workspace = true }
 log = { workspace = true }
 # Playback only: the engine decodes its own audio and hands rodio PCM buffers,
 # so rodio's decoders (symphonia), dither and microphone recording stay off.
-rodio = { version = "0.22", default-features = false, features = ["playback"] }
+rodio = { version = "0.22", default-features = false }
+
+# CPAL playback everywhere CPAL has a host. HarmonyOS has none (its
+# target_os is "linux", which would pick ALSA): it plays the same rodio mixer
+# through OHAudio instead (`audio::ohos_output`).
+[target.'cfg(not(target_env = "ohos"))'.dependencies.rodio]
+version = "0.22"
+default-features = false
+features = ["playback"]
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = { version = "0.2", optional = true }

@@ -34,6 +34,11 @@ impl Autosave {
         is_due(minutes, now.duration_since(since), single_player, frame, self.frame)
     }
 
+    /// Whether an offline match has moved since its last autosave, due or not.
+    pub fn advanced(&self, single_player: bool, frame: Option<u32>) -> bool {
+        single_player && frame.is_some_and(|frame| frame > 0) && frame != self.frame
+    }
+
     pub fn mark_saved(&mut self, now: Instant, frame: Option<u32>) {
         self.since = Some(now);
         self.frame = frame;
@@ -67,6 +72,18 @@ mod tests {
         assert!(!is_due(0, FIVE, true, Some(900), None));
         assert!(!is_due(5, FIVE, false, Some(900), None));
         assert!(is_due(5, FIVE, true, Some(900), None));
+    }
+
+    #[test]
+    fn leaving_the_screen_saves_an_offline_match_that_moved() {
+        let mut autosave = Autosave::default();
+        assert!(autosave.advanced(true, Some(10)));
+        assert!(!autosave.advanced(false, Some(10)), "a network match");
+        assert!(!autosave.advanced(true, Some(0)), "nothing played yet");
+        assert!(!autosave.advanced(true, None), "no match");
+        autosave.mark_saved(Instant::now(), Some(10));
+        assert!(!autosave.advanced(true, Some(10)), "already saved");
+        assert!(autosave.advanced(true, Some(11)));
     }
 
     #[test]

@@ -97,7 +97,7 @@ pub(super) const KNOWN_NESTED_MIX_NAMES: &[&str] = &[
 ];
 
 /// Active Yuri's Revenge requires both masters, in this order.
-pub const MASTER_ARCHIVES: [&str; 2] = ["ra2md.mix", "ra2.mix"];
+pub use crate::util::case_insensitive_path::MASTER_ARCHIVES;
 
 impl<Room: RoomIniSources> AssetStore<Room> {
     /// Register the loading-screen archive pair at the scenario-load boundary.

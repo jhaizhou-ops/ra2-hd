@@ -372,6 +372,11 @@ impl RetainedRadarTracker {
         self.action40_building_tail_pending = false;
     }
 
+    #[inline]
+    pub fn has_action40_building_tail_pending(&self) -> bool {
+        self.action40_building_tail_pending
+    }
+
     pub fn take_action40_building_tail_pending(&mut self) -> bool {
         std::mem::take(&mut self.action40_building_tail_pending)
     }

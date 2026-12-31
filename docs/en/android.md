@@ -255,7 +255,7 @@ own:
 
 | Row | Action |
 |---|---|
-| Add Mod | Choose ZIPs and Choose Folder open the system file manager (`VeraActivity.pickModZip`, `pickModFolder`). The activity copies the pick into `files/tmp/mod-import-*/`, keeping its name, and Add Mod's usual preview and install take it from there (`app::shell_mod_import`). The copies are deleted once the import ends or Add Mod closes, and at the next start. Make Your Own starts a new mod instead. |
+| Add Mod | Choose ZIPs and Choose Folder open the system file manager (`VeraActivity.pickModZip`, `pickModFolder`). The activity copies the pick into `files/tmp/mod-import-*/`, keeping its name, and Add Mod's usual preview and install take it from there (`app::shell_mod_import`). The copies are deleted once the import ends or Add Mod closes, and at the next start. A ZIP whose first entry is under `VERA HD/` is the HD pack instead: it is read once, straight from the picked document, into `files/Mods/.vera-hd-*/` and renamed to `files/Mods/VERA HD`, the mod the next start plays by default (`AssetImportJob.installHdPack`). The startup import's ZIP picker takes the game ZIP and the HD pack together. Make Your Own starts a new mod instead. |
 | Export Mod | Asks for a ZIP or a folder copy. A ZIP is packed into its own cache folder so an earlier share stays readable. Cancel or Back stops packing. The result opens in the system share panel (`VeraActivity.exportModZip`, FileProvider); a folder copy goes to `ACTION_OPEN_DOCUMENT_TREE` (`exportMod`). |
 | Rename Mod | Asks for a new name; renames the folder, keeps a shown `mod.ini` `Name=` and the next start's choice in step. |
 | Delete Mod | Asks first, then removes the folder and its home-screen shortcuts. |
@@ -298,33 +298,16 @@ retail red star read out of the player's `GAME.EXE`, or VERA's artwork when the
 Options page's VERA Icon box is ticked. A launcher icon has to be a resource
 compiled into the package, so Android carries both instead:
 
-- `res/mipmap-*/ic_launcher_vera*.png`: the VERA emblem from the macOS title
-  bar's logo (`src/app/title_bar_logo@2x.png`, its left 40 x 44 pixels) on a
-  quiet radar. It is the default, because `[VERA] VeraIcon` is on by default on
-  Android only, and it is also the app's icon in Settings and on a pinned mod
-  shortcut.
-- `res/mipmap-*/ic_launcher_retail*.png` from `.github/release/icon.png`, the red
-  star the release packages already ship, which unticking the VERA Icon box
-  selects.
-
-The generated `ic_launcher_vera*.png` files and `res/drawable-nodpi/splash_hero.jpg`
-are standalone VERA20K branding assets (All Rights Reserved, not licensed under the
-GPLv3; see [`LEGAL.md`](../../LEGAL.md#vera20k-branding)).
-
-The red star is game art, not ours: Command & Conquer, Red Alert and Yuri's
-Revenge are trademarks of Electronic Arts Inc., and the program icon is Red
-Alert 2's red star, owned by Electronic Arts. VERA20k is not affiliated with or
-endorsed by Electronic Arts. `.github/release/README.txt.in` and the Windows
-version resource say the same for the release packages.
-
-Each density also has a `*_foreground.png` on the adaptive icon's 108 dp
-canvas, and `res/mipmap-anydpi-v26/ic_launcher_<name>.xml` pairs it with a
-background, so every launcher mask crops the icon correctly. The red star sits
-whole inside the middle 72 dp on its median colour, which
-`res/values/ic_launcher_backgrounds.xml` holds. VERA's icon has two drawn
-layers: the emblem over a dark halo, and the radar
-(`ic_launcher_vera_background.png`), which covers the whole 108 dp so a
-launcher's motion effects find radar at the edges too.
+Both entries now carry the same icon, the iOS app's red "2" shield
+(`ios/Assets.xcassets/AppIcon.appiconset/AppIcon.png`):
+`res/mipmap-*/ic_launcher_vera*.png` and `ic_launcher_retail*.png` are the same
+pictures, and both adaptive icons put the shield's foreground over
+`ic_launcher_vera_background.png`. `.github/release/icon.png`,
+`.github/release/windows/vera20k.ico` and the window icon `src/app/app_icon.png`
+(on macOS's icon grid) are the same picture. `res/drawable-nodpi/splash_hero.jpg`, the launch window,
+is the shield on the dark `splash_background`, like the iOS launch screen.
+`android/tools/make_launcher_icons.py` still draws the old star and radar icons:
+do not run it over these.
 
 The foregrounds are the Android 12+ splash icons: each entry's theme
 (`Theme.Vera20k.RetailSplash` / `Theme.Vera20k.VeraSplash`, declared per alias)
@@ -553,7 +536,7 @@ native build, with byte-identical results; the rest is Android only):
 |---|---|
 | Desktop: pages are composed one at a time and their sprites freed with them (`pack_picture_pages` returns an iterator) | about one copy of all picture texels (the composed pages held next to the sprites) |
 | `mip_chain` reads each level from the chain it builds instead of copying level 0 twice | two page-sized transient copies per page |
-| Android: picture frames go onto the browser build's picture budget (`render/sprite_atlas_budget.rs`, 512 MiB of 2048-texel pages) instead of packed pages; the pages drawn longest ago are emptied and their frames read again from their files when drawn; the uploads' staging copies are retired every 32 MiB (`retire_page_upload`) | the picture pages no longer grow with every type and house colour a match shows |
+| Android and iOS: picture frames go onto the browser build's picture budget (`render/sprite_atlas_budget.rs`, 512 MiB of 2048-texel pages) instead of packed pages; the pages drawn longest ago are emptied and their frames read again from their files when drawn; the uploads' staging copies are retired every 32 MiB (`retire_page_upload`) | the picture pages no longer grow with every type and house colour a match shows (an iPhone match had 1.3 GiB of them after three minutes) |
 | Android: picture files decode and draw in groups of at most 192 MiB of decoded frames, each group's decoded pictures released before the next (`PICTURE_DECODE_CHUNK_BYTES`) | the decoded canvases of all but one group |
 | Android: `mallopt(M_PURGE)` after the draw stage, after each page and at the end | resident size follows what is live |
 
@@ -907,8 +890,7 @@ the offsets.
 
 The Options page's **Touch Controls** box (`[VERA] TouchControls=` in
 `VERA.INI`, on by default; Controls page, or the VERA20k list under
-Extensions) plays battles with touch buttons in place of the sidebar and the
-command bar. The game reads the box as each battle begins
+Extensions) plays battles with touch buttons in place of the command bar. The game reads the box as each battle begins
 (`loading::transitions::install_world_presentation` calls
 `touch_hud::set_enabled`), so a change made during a battle applies from the
 next one. Off, battles keep the original sidebar and command bar and the
@@ -916,35 +898,20 @@ touch mapper above. The overlay is `TouchHud.kt` over the activity; what it
 shows and what its buttons do is the browser's touch HUD (`app::mobile_hud`,
 [wasm.md](wasm.md#touch-hud-experiment)).
 
-With it on, the battlefield fills the window and the radar floats in the
-corner. Tap **Build** to open or close the production drawer. Tap a card to
-queue it, or hold it to pause or cancel as you would with a right click. When a
-building or superweapon is ready, tap the desired spot and then **Confirm**.
-While a building is placed or a superweapon aimed, the Confirm/Cancel row
-follows the target instead of staying at the bottom: it sits above the
-target's SHP (for a superweapon, its targeting cursor's icon), its height taken
-from that SHP's top, and it moves aside from the minimap, the corner buttons
-and the target itself. The engine publishes the rectangle as `aimAt` in the
-overlay's state, every 40 ms while aiming, and the overlay polls every 33 ms so
-a fast drag keeps up; without a target rectangle the row stays at the bottom
-center.
+With it on, a match plays as on iOS ([ios.md](ios.md#touch)): the original
+sidebar stays on the right, translucent, and `TouchHud.kt` adds frameless
+glyph keys on translucent dark backs (`HudViews.kt`):
 
-With **Shift-Click Batch Queue** enabled, eligible unit tabs in **Build**
-offer **×1**, the configured batch size (default **×5**) and **∞**.
-Choose a quantity and tap a unit. In **∞** mode tap the same unit again
-to stop future production without cancelling the queue. Switching tabs
-returns to **×1**. Use **×1** to resume a held build. Long press still
-holds or cancels an order. Turning batch queueing off stops repeats.
-
-Drag one finger across the battlefield to box-select, double-tap one of your
-units to select the visible units of its type, or hold a unit to inspect it.
-Drag two fingers to move the map and pinch to zoom by default. The stick in the lower left also moves the camera
-without changing the selection. With **Camera Stick** off, dragging one finger
-moves the map instead, and holding empty ground starts the selection box.
-Tap with two fingers to right-click: this clears the selection, or gives the order
-with **Right-Click Orders** on. It does not cancel a building or a superweapon
-you are aiming. Open **Teams**: hold a team number to assign
-the current selection, then tap to recall it.
+- **Left:** Base, the latest alert while there is one, and Chat; under them team
+  keys 1–5. A tap selects the team, a quick second tap centres the camera on it,
+  and a tap on an empty key while units are selected makes them that team. A
+  long press opens Join and Disband.
+- **Bottom:** shown only while something of yours is selected. For units: one
+  chip per type with its count (tap keeps only that type, hold selects all of
+  that type), then Deploy, Guard, Stop, Scatter, Force fire, Force move,
+  Waypoint, Team and Deselect. For a building: Repair, Sell, Primary on a
+  factory, and a factory's buildables with prices or their queue state.
+- A long press on anything that is not yours shows its info card.
 
 **Orders** offers attack move, force fire and the other keyboard orders;
 hold attack move or force fire to leave it armed. Tap the **Base** or **Alert**
@@ -970,6 +937,15 @@ drawer, above a bottom dock, or in the safe area's bottom right below a
 top-docked row; overlays that do not report rects (such as the browser touch
 HUD) fall back to a 52 dp bottom inset, and compact timer folding limits stay
 the same across platforms.
+One finger dragged on the battlefield draws the select box; two fingers pan,
+pinch zooms, and a two-finger tap cancels. A long press on one of your units
+adds it to the selection or takes it out, with a short buzz
+(`VeraActivity.hudHaptic`, called through `touch_hud::set_haptic`). Placing a
+building or aiming a superweapon starts at the centre of the screen; one finger
+moves the target by the same amount, and only Confirm places or fires. The
+Confirm/Cancel row follows the target's rectangle (`aimAt`, polled every 33 ms)
+and stays clear of the team column. After layout the overlay reports its `safe`
+rectangle as window fractions (`{"c":"safe"}`).
 
 The top bar, category dock and **Base**/**Alert** controls use 44 dp Material
 Symbols vector drawables, while the Build drawer's production tabs use 44 dp
@@ -1064,11 +1040,8 @@ the battlefield leave the camera alone.
 
 Residuals:
 
-- The command bar's beacon, planning mode and cheer buttons have no touch
-  button: with Touch Controls on they need a keyboard.
-- While a finger holds the camera stick, a second finger on the battlefield
-  does nothing: the window gives a touch to the view its first finger landed
-  on, so that a pinch keeps both fingers.
+- The command bar's beacon and cheer buttons have no touch button: with
+  Touch Controls on they need a keyboard.
 
 ## A touch HUD from the embedding app
 

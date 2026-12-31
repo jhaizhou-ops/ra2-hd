@@ -55,14 +55,27 @@ pub fn exit_confirm(csf: &CsfLookup<'_>) -> ShellBox {
     message(csf, [body, OK, CANCEL, NONE])
 }
 
-/// Same art, slots and cancellation behavior as Exit Game.
+/// Same art, slots and cancellation behavior as Exit Game. iOS and Android
+/// cannot start the app again (`restart::start_again`): the player is told it
+/// closes and opens in the other edition when opened again.
 pub fn edition_confirm(csf: &CsfLookup<'_>, ra2: bool) -> ShellBox {
-    let body = if ra2 {
-        ("VERA:ConfirmSwitchToRA2", "Restart in Red Alert 2?")
-    } else {
-        ("VERA:ConfirmSwitchToYR", "Restart in Yuri's Revenge?")
-    };
-    message(csf, [body, OK, CANCEL, NONE])
+    let by_hand = cfg!(any(target_os = "ios", target_os = "android", target_env = "ohos"));
+    message(csf, [edition_question(ra2, by_hand), OK, CANCEL, NONE])
+}
+
+fn edition_question(ra2: bool, by_hand: bool) -> (&'static str, &'static str) {
+    match (ra2, by_hand) {
+        (true, false) => ("VERA:ConfirmSwitchToRA2", "Restart in Red Alert 2?"),
+        (false, false) => ("VERA:ConfirmSwitchToYR", "Restart in Yuri's Revenge?"),
+        (true, true) => (
+            "VERA:ConfirmSwitchToRA2Reopen",
+            "Switching closes the game; open it again by hand and it starts in Red Alert 2. Switch?",
+        ),
+        (false, true) => (
+            "VERA:ConfirmSwitchToYRReopen",
+            "Switching closes the game; open it again by hand and it starts in Yuri's Revenge. Switch?",
+        ),
+    }
 }
 
 /// VERA's Esc menu: the main menu's own Options (0), Cancel (1) and Exit
@@ -104,6 +117,14 @@ mod tests {
         assert_eq!(
             captions(edition_confirm(&lookup, false)),
             ["VERA:ConfirmSwitchToYR", "TXT_OK", "GUI:Cancel"]
+        );
+        assert_eq!(
+            edition_question(true, true).0,
+            "VERA:ConfirmSwitchToRA2Reopen"
+        );
+        assert_eq!(
+            edition_question(false, true).0,
+            "VERA:ConfirmSwitchToYRReopen"
         );
         assert_eq!(
             captions(campaign_replay(&lookup)),

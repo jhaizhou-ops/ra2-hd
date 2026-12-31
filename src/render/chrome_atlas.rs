@@ -483,7 +483,8 @@ pub fn pack_chrome_atlas(
         log::debug!("  {}: {}x{}", piece.label, piece.width, piece.height);
     }
 
-    let texture = batch.create_texture(gpu, &rgba, width, height);
+    let mut texture = batch.create_texture(gpu, &rgba, width, height);
+    texture.hd = hd_twin(gpu, batch, atlas_name, pieces, [width, height], &origins, &texture);
     let entries = pieces
         .iter()
         .zip(origins)
@@ -498,6 +499,162 @@ pub fn pack_chrome_atlas(
         .collect();
     Some((texture, entries))
 }
+
+/// Twin texels per page pixel each way. The menus stretch their pages 1.33x
+/// (1280x800) to 2.7x (4K); a 4x twin of a 1024x4096 page would hold 256 MB
+/// and pass the GPU's 16384 px on the taller pages.
+const TWIN_SCALE: u32 = 2;
+
+/// VERA's HD art (`docs/en/hd-art.md`, "HD interface"): the binding of
+/// `page`'s twin, [`TWIN_SCALE`] times its size in the same layout, each
+/// piece the pack's picture (`shell/<hash>.png`, 4x or 2x the piece,
+/// [`hd_terrain::tile_hash`] of the piece) where it has one and the piece
+/// scaled up where not. `None` without
+/// the pack's `shell` folder, when it has a picture for none of `pieces`, on
+/// the WebGL2 fallback (as every HD twin), or when the twin is past the
+/// device's textures: the page then stays 1x.
+/// `VERA20K_HD_DUMP_SHELL=<folder>` writes each piece the pack lacks as
+/// `<hash>.srgba` (u16 width, u16 height, RGBA).
+///
+/// [`hd_terrain::tile_hash`]: crate::render::hd_terrain::tile_hash
+fn hd_twin(
+    gpu: &GpuContext,
+    batch: &BatchRenderer,
+    atlas_name: &str,
+    pieces: &[ChromePiece],
+    page: [u32; 2],
+    origins: &[[u32; 2]],
+    texture: &BatchTexture,
+) -> Option<wgpu::BindGroup> {
+    use crate::render::{hd_art, hd_terrain};
+    if crate::render::gpu::webgl_fallback(gpu.device()) {
+        return None;
+    }
+    let pack = hd_art::pack_subdir("shell");
+    hd_terrain::dump_rgba_to(
+        "VERA20K_HD_DUMP_SHELL",
+        pack.clone(),
+        pieces
+            .iter()
+            .map(|piece| (piece.width, piece.height, piece.rgba.as_slice())),
+        "srgba",
+    );
+    let pack = pack.filter(|dir| dir.is_dir())?;
+    let arts: Vec<Option<Vec<u8>>> = pieces
+        .iter()
+        .map(|piece| {
+            let size = [piece.width, piece.height];
+            let hash = hd_terrain::tile_hash(piece.width, piece.height, &piece.rgba);
+            let path = pack.join(format!("{hash:016x}.png"));
+            crate::render::hd_loader::read_picture(&path, &hd_terrain::art_sizes(size))
+        })
+        .collect();
+    let found = arts.iter().flatten().count();
+    if found == 0 {
+        return None;
+    }
+    let size = page.map(|side| side * TWIN_SCALE);
+    if !crate::render::gpu::texture_fits(gpu.device(), size) {
+        log::warn!(
+            "HD art: the {atlas_name} twin ({}x{}) is past this GPU's textures; it stays 1x",
+            size[0],
+            size[1]
+        );
+        return None;
+    }
+    let twin = hd_art::create_twin_texture(gpu.device(), atlas_name, size, hd_art::TWIN_LEVELS);
+    for ((piece, art), &origin) in pieces.iter().zip(&arts).zip(origins) {
+        let piece_size = [piece.width, piece.height];
+        let art = art
+            .as_deref()
+            .map(|art| (art, hd_terrain::art_scale(piece_size, art)));
+        // 4x art is composed at 4x and averaged (premultiplied) to 2x; a
+        // piece without art, or with 2x art, is composed at 2x directly.
+        let compose = |scale| {
+            hd_art::compose_rgba_twin(
+                &piece.rgba,
+                piece_size,
+                scale,
+                art,
+                hd_art::TwinShape::Art,
+                [0, 255, 255],
+            )
+        };
+        let texels = match art {
+            Some((_, scale)) if scale > TWIN_SCALE => hd_art::half_level(
+                &compose(scale),
+                piece_size.map(|v| v * scale),
+            ),
+            _ => compose(TWIN_SCALE),
+        };
+        let (origin, size, texels) = with_edge_gutter(
+            origin.map(|v| v * TWIN_SCALE),
+            piece_size.map(|v| v * TWIN_SCALE),
+            &texels,
+            size,
+        );
+        hd_art::write_twin(gpu.queue(), &twin, origin, size, &texels);
+    }
+    // The twin's staging copy, as large as the twin, goes at once.
+    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
+    crate::render::picture_zoom::retire_page_upload(gpu.device(), gpu.queue());
+    log::info!(
+        "HD art: {atlas_name} twin {}x{}, the pack's picture for {found} of {} pieces",
+        size[0],
+        size[1],
+        pieces.len()
+    );
+    let view = twin.create_view(&Default::default());
+    Some(batch.create_chrome_hd_binding(gpu.device(), &view, &texture.source_indices))
+}
+
+/// Twin texels `texels` (`size`, at `origin` of a `twin`-sized twin) with
+/// their edge texels repeated [`TWIN_GUTTER`] texels outward on each side
+/// the twin has room for: the new origin, size and texels. A piece's 1x
+/// pixels are read nearest, so a stretched piece shows its own edge; the
+/// twin is read linearly, and without this a piece drawn larger than its
+/// twin (a one-pixel solid stretched to a colour swatch, a face stretched to
+/// its control) blends its edges with the transparent gap toward the next
+/// piece and loses its corners. The atlas leaves `ATLAS_PADDING` 1x pixels
+/// between pieces, twice [`TWIN_GUTTER`] at the twin's scale, so neighbours'
+/// gutters meet but never overlap; [`TWIN_GUTTER`] is even, so the twin's
+/// second level keeps one gutter texel.
+fn with_edge_gutter(
+    origin: [u32; 2],
+    size: [u32; 2],
+    texels: &[u8],
+    twin: [u32; 2],
+) -> ([u32; 2], [u32; 2], Vec<u8>) {
+    let room = |before: u32| {
+        if before >= TWIN_GUTTER {
+            TWIN_GUTTER
+        } else {
+            0
+        }
+    };
+    let [left, top] = [room(origin[0]), room(origin[1])];
+    let [right, bottom] = [
+        room(twin[0].saturating_sub(origin[0] + size[0])),
+        room(twin[1].saturating_sub(origin[1] + size[1])),
+    ];
+    let [width, height] = [size[0] + left + right, size[1] + top + bottom];
+    if size[0] == 0 || size[1] == 0 || texels.len() != (size[0] * size[1] * 4) as usize {
+        return (origin, size, texels.to_vec());
+    }
+    let mut out = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let from_y = y.saturating_sub(top).min(size[1] - 1);
+        for x in 0..width {
+            let from_x = x.saturating_sub(left).min(size[0] - 1);
+            let at = ((from_y * size[0] + from_x) * 4) as usize;
+            out.extend_from_slice(&texels[at..at + 4]);
+        }
+    }
+    ([origin[0] - left, origin[1] - top], [width, height], out)
+}
+
+/// The twin texels each piece's edge repeats outward ([`with_edge_gutter`]).
+const TWIN_GUTTER: u32 = ATLAS_PADDING * TWIN_SCALE / 2;
 
 #[cfg(all(test, tests_render_a_r))]
 mod tests {
@@ -527,6 +684,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_twin_piece_repeats_its_edge_into_the_gap_it_has_room_for() {
+        // A 2x2 piece (one 1x pixel) of a 16x16 twin: 2 texels each way
+        // from the middle, none past the twin's top-left corner.
+        let red = [255, 0, 0, 255];
+        let texels = red.repeat(4);
+        let (origin, size, out) = with_edge_gutter([4, 4], [2, 2], &texels, [16, 16]);
+        assert_eq!((origin, size), ([2, 2], [6, 6]));
+        assert_eq!(out, red.repeat(36));
+        let (origin, size, _) = with_edge_gutter([0, 0], [2, 2], &texels, [16, 16]);
+        assert_eq!((origin, size), ([0, 0], [4, 4]));
+        let (origin, size, _) = with_edge_gutter([14, 14], [2, 2], &texels, [16, 16]);
+        assert_eq!((origin, size), ([12, 12], [4, 4]));
     }
 
     #[test]

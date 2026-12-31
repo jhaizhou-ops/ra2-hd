@@ -15,14 +15,43 @@
 //! Its words come from VERA's language files (`crate::i18n`): the dialog shows
 //! before the game's string table can load.
 
-/// Whether this build offers the import wizard.
+/// Whether this launch offers the import wizard.
 ///
-/// Android only. The desktop builds keep the startup card exactly as it was
-/// before this dialog existed — a single Quit — because a packaged desktop
-/// launch already has a native folder chooser. Every gate on this dialog (the
-/// card's button, the body swap) uses this constant, so the desktop card cannot
-/// drift one branch at a time.
-pub const AVAILABLE: bool = cfg!(target_os = "android");
+/// Android and iOS always; the macOS app once its pickers are installed
+/// (`app::mac_pack_import`, on a launch from the app bundle). Other desktop
+/// launches keep the startup card exactly as it was before this dialog existed
+/// — a single Quit — because VERA.INI or their folder points them at the
+/// game. Every gate on this dialog (the card's button, the body swap) uses
+/// this, so the desktop card cannot drift one branch at a time.
+pub fn available() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos"))
+        || (cfg!(target_os = "macos") && crate::util::folder_picker::installed())
+}
+
+/// Whether the dialog offers a folder as well as a ZIP. iOS takes the
+/// downloaded resource pack only: its Files app hands out a ZIP readily, and
+/// the pack is what players download. The macOS app offers the ZIP first and
+/// an installed game's folder after it.
+/// HarmonyOS phones and tablets take the ZIP only, as iOS; its PC offers
+/// both through the macOS card ([`mac_app`]).
+pub const FOLDER_PICK: bool = cfg!(any(target_os = "android", target_os = "macos"));
+
+/// The macOS app's card: the ZIP is the first button, its explanation says
+/// Finder and Click, the finished import restarts the game itself, and no
+/// path is shown, since the app's data folder carries the engine's name.
+/// A HarmonyOS 2-in-1 / PC shows the same card: it plays as the macOS app
+/// ([`set_desktop_app`]).
+pub fn mac_app() -> bool {
+    cfg!(target_os = "macos") || DESKTOP_APP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set by a HarmonyOS 2-in-1 / PC at start: it shows the macOS app's card.
+static DESKTOP_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A platform whose desktop build plays as the macOS app (HarmonyOS PC).
+pub fn set_desktop_app(desktop: bool) {
+    DESKTOP_APP.store(desktop, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Where the import flow stands.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -92,8 +121,29 @@ impl AssetImport {
         self.step = ImportStep::Done;
     }
 
+    /// The copy's directory named its total size.
+    pub fn size_copy(&mut self, total: u64) {
+        if let ImportStep::Copying { done, .. } = self.step {
+            self.step = ImportStep::Copying {
+                done,
+                total: Some(total),
+            };
+        }
+    }
+
     pub fn fail(&mut self, why: impl Into<String>) {
         self.step = ImportStep::Failed(why.into());
+    }
+
+    /// The device lacks the room: say how much the import needs and how much
+    /// is free, in GB with one decimal: 10^9 bytes, the unit a phone's storage
+    /// page uses.
+    pub fn fail_for_space(&mut self, needed: u64, free: u64) {
+        let gb = |bytes: u64| format!("{:.1}", bytes as f64 / 1e9);
+        self.fail(crate::i18n::tr_fill(
+            "VERA:ImportNoSpace",
+            &[("needed", &gb(needed)), ("free", &gb(free))],
+        ));
     }
 
     pub fn title(&self) -> String {
@@ -105,6 +155,7 @@ impl AssetImport {
         use crate::i18n::{tr, tr_fill};
         const MB: u64 = 1024 * 1024;
         let step = match &self.step {
+            ImportStep::Done if mac_app() => return tr("VERA:ImportCopiedMac"),
             ImportStep::Done => return tr("VERA:ImportCopied"),
             ImportStep::Closed | ImportStep::Choose => None,
             ImportStep::Copying {
@@ -120,11 +171,20 @@ impl AssetImport {
             ImportStep::Cancelling => Some(tr("VERA:ImportCancelling")),
             ImportStep::Failed(why) => Some(tr_fill("VERA:ImportFailed", &[("reason", why)])),
         };
-        let mut text = tr("VERA:ImportExplain");
+        let mut text = tr(if mac_app() {
+            "VERA:ImportExplainMac"
+        } else if FOLDER_PICK {
+            "VERA:ImportExplain"
+        } else {
+            "VERA:ImportExplainZip"
+        });
         text.push_str("\n\n");
         if let Some(step) = step {
             text.push_str(&step);
             text.push_str("\n\n");
+        }
+        if mac_app() {
+            return text.trim_end().to_owned();
         }
         text.push_str(&tr_fill("VERA:ImportGameFilesAt", &[("path", &game_files)]));
         if !config.is_empty() {
@@ -197,6 +257,26 @@ mod tests {
         dialog.start_copy(None);
         dialog.advance_copy(8 * 1024 * 1024);
         assert!(dialog.body("", "").contains("Copying: 8 MB."));
+    }
+
+    /// The macOS app's card names no path: its data folder,
+    /// `~/Library/Application Support/VERA20k`, carries the engine's name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_mac_card_names_no_path_at_any_step() {
+        let game = "/Users/p/Library/Application Support/VERA20k/Yuri's Revenge";
+        let config = "/Users/p/Library/Application Support/VERA20k/VERA.INI";
+        let mut dialog = AssetImport::default();
+        dialog.open();
+        assert!(dialog.body(game, config).contains("RA2-HD.zip"));
+        dialog.start_copy(Some(100 << 20));
+        dialog.advance_copy(50 << 20);
+        assert!(dialog.body(game, config).contains("50 of 100 MB"));
+        dialog.finish_copy();
+        for body in [dialog.body(game, config)] {
+            assert!(!body.contains("VERA20k"), "{body}");
+            assert!(body.contains("Restart"), "{body}");
+        }
     }
 
     #[test]

@@ -78,7 +78,7 @@ pub(super) use help::locale_name;
 pub use help::{badge_help, player_badge, status_help};
 #[cfg(not(any(target_os = "android", target_os = "horizon")))]
 pub use input::ime_edit_rect;
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
 pub use input::ime_gui;
 pub use input::{create_layout, key_press, popup_scale, sync};
 pub(super) use input::{cursor_moved, mouse};
@@ -3126,7 +3126,7 @@ fn answer_resolution(
 
 /// Android: BACK on a lobby popup, which is its Cancel: the Create Game box
 /// returns to the lobby and a password prompt abandons the join.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub fn cancel_popup(
     owners: &mut WolShellOwners<'_>,
     rt: &mut WolRuntime<'_>,

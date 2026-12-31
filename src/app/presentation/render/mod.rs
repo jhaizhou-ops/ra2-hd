@@ -135,6 +135,263 @@ use crate::app::diagnostics::state::RenderPhases;
 #[cfg(feature = "perf")]
 use crate::app::diagnostics::perf_recorder::RenderPerfStats;
 
+/// Exhaustive input key for skipping redundant `build_sidebar_instances()` and
+/// sidebar GPU buffer uploads on intermediate interpolated frames where nothing
+/// affecting the sidebar or minimap viewport changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SidebarCacheKey {
+    runtime_ptr: usize,
+    view_revision: u64,
+    radar_anim_picture_gen: u64,
+    playfield_revision: u64,
+    gadget_bits: u64,
+    tab_flash_states: [u8; 4],
+    camera_bits: [u32; 3],
+    sidebar_cursor_bits: Option<[u32; 2]>,
+    render_size: (u32, u32),
+    comp_size: (u32, u32),
+    frame_scale_bits: u32,
+    minimap_visible: bool,
+    fonts_fetched: usize,
+    atlas_growths: u64,
+    side_text: [u8; 3],
+    label_text: [u8; 3],
+    beacons_len: usize,
+    smooth_chrome: bool,
+    group_credits_digits: bool,
+    campaign_faction_colors: bool,
+}
+
+struct CachedSidebar {
+    key: SidebarCacheKey,
+    instances: build_instances::SidebarInstances,
+}
+
+/// Exhaustive lossless key for caching static ground instances (terrain tiles,
+/// bridge shadows, smudges) across full 60 FPS battle frames whenever camera
+/// and underlying ground/lighting/smudge/overlay state did not change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StaticGroundKey {
+    runtime_ptr: usize,
+    terrain_rev: u64,
+    lighting_rev: u64,
+    smudge_rev: (u64, u64),
+    overlay_rev: u64,
+    overlay_entries_len: usize,
+    fog_gen: u64,
+    camera_bits: [u32; 3],
+    viewport_bits: [u32; 2],
+    conceals_objects: bool,
+    smooth_lighting: bool,
+    sandbox: bool,
+    hd_art_on: bool,
+    atlas_growths: u64,
+    has_tile_atlas: bool,
+    has_terrain_grid: bool,
+    has_bridge_atlas: bool,
+    has_overlay_atlas: bool,
+}
+
+struct CachedStaticGround {
+    key: StaticGroundKey,
+    data: build_instances::StaticGroundData,
+}
+
+/// What one battlefield render keeps for the next while its inputs hold
+/// still, in `RendererState::retained_draw`.
+#[derive(Default)]
+struct RetainedDraw {
+    sidebar: Option<CachedSidebar>,
+    static_ground: Option<CachedStaticGround>,
+}
+
+impl RetainedDraw {
+    fn of(renderer: &mut RendererState) -> &mut Self {
+        renderer
+            .retained_draw
+            .get_or_insert_with(|| Box::new(Self::default()) as Box<dyn std::any::Any>)
+            .downcast_mut::<Self>()
+            .expect("only render_game fills the retained draw")
+    }
+}
+
+impl StaticGroundKey {
+    fn from_state(
+        state: &GameRenderCtx<'_>,
+        vsw: f32,
+        vsh: f32,
+        sandbox: bool,
+        hd_art_on: bool,
+        local_owner: Option<&str>,
+    ) -> Option<Self> {
+        let runtime = state.match_state.sim_runtime.presentation()?;
+        let view = runtime.view();
+        let input = &*state.match_state.input;
+        let presentation = &*state.match_state.match_presentation;
+        let atlases = presentation.atlases();
+        let conceals_objects = state.config.fog_conceals_objects(runtime.simulation.session());
+        let fog_gen = if conceals_objects && !sandbox {
+            let owner_id = local_owner.and_then(|o| view.interner().get(o));
+            view.fog().effective_view_generation(owner_id)
+        } else {
+            0
+        };
+        Some(Self {
+            runtime_ptr: runtime as *const _ as usize,
+            terrain_rev: view
+                .resolved_terrain()
+                .map_or(0, crate::map::resolved_terrain::ResolvedTerrainGrid::revision),
+            lighting_rev: presentation.effects().lighting().revision(),
+            smudge_rev: view
+                .simulation()
+                .smudge_grid()
+                .map_or((0, 0), crate::sim::smudge_grid::SmudgeGrid::revision),
+            overlay_rev: view
+                .overlay_grid()
+                .map_or(0, crate::sim::overlay_grid::OverlayGrid::revision),
+            overlay_entries_len: presentation.map_view().overlays().as_slice().len(),
+            fog_gen,
+            camera_bits: [
+                input.camera_x().to_bits(),
+                input.camera_y().to_bits(),
+                input.zoom_level().to_bits(),
+            ],
+            viewport_bits: [vsw.to_bits(), vsh.to_bits()],
+            conceals_objects,
+            smooth_lighting: state.renderer.smooth_lightmap.is_enabled(),
+            sandbox,
+            hd_art_on,
+            atlas_growths: atlases.atlas_growth_published(),
+            has_tile_atlas: atlases.tile_atlas().is_some(),
+            has_terrain_grid: presentation.map_view().terrain_grid().is_some(),
+            has_bridge_atlas: atlases.bridge_atlas().is_some(),
+            has_overlay_atlas: atlases.overlay_atlas().is_some(),
+        })
+    }
+}
+
+impl SidebarCacheKey {
+    fn from_state(state: &GameRenderCtx<'_>) -> Option<Self> {
+        let presentation = &*state.match_state.match_presentation;
+        let rules = crate::app::shell_rules::active_rules(
+            state.frontend.rules_source,
+            state.shell_rules,
+            state.match_state.sim_runtime.rules(),
+        );
+        // The per-factory bar and the left support powers bar follow the
+        // cursor, the selection and the factories' progress on their own.
+        if state.match_state.ui_modules.is_some()
+            || rules.is_some_and(|rules| rules.general.per_factory_queues)
+            || state.settings.effective_left_sw_bar()
+            || presentation.sidebar().power_bar_anim().in_motion()
+            || presentation
+                .radar()
+                .radar_anim()
+                .is_some_and(|radar| radar.housing_moving())
+            || crate::app::radar_movie::has_pending(presentation)
+            || !state
+                .renderer
+                .sidebar_surface
+                .as_ref()
+                .is_some_and(|surface| surface.has_drawn())
+        {
+            return None;
+        }
+        let runtime = state.match_state.sim_runtime.presentation()?;
+        let input = &*state.match_state.input;
+        let screen = state.frontend.screen;
+        let projection = presentation.sidebar().projection();
+        let sidebar_cursor_bits = projection
+            .view()
+            .is_some_and(|v| input.cursor_x() >= v.panel_rect.x - 48.0)
+            .then_some([input.cursor_x().to_bits(), input.cursor_y().to_bits()]);
+        let gs = presentation.sidebar().gadgets();
+        let mut gadget_bits: u64 = 0;
+        let flags: [bool; 10] = [
+            gs.repair_mode_on,
+            gs.sell_mode_on,
+            gs.place_beacon_mode_on,
+            gs.power_mode_on,
+            gs.scroll_down_pressed,
+            gs.scroll_up_pressed,
+            gs.top_pressed[0],
+            gs.top_pressed[1],
+            gs.command_bar_closed,
+            gs.command_thumb_pressed,
+        ];
+        for (i, flag) in flags.iter().enumerate() {
+            if *flag {
+                gadget_bits |= 1u64 << i;
+            }
+        }
+        for (i, &disabled) in gs.tab_disabled.iter().enumerate() {
+            if disabled {
+                gadget_bits |= 1u64 << (10 + i);
+            }
+        }
+        for (i, &pressed) in gs.command_pressed.iter().enumerate() {
+            if pressed {
+                gadget_bits |= 1u64 << (14 + i);
+            }
+        }
+        for (i, flash) in gs.tab_flashes.iter().enumerate() {
+            if flash.disabled {
+                gadget_bits |= 1u64 << (25 + i);
+            }
+        }
+        let tab_flash_states = [
+            gs.tab_flashes[0].state,
+            gs.tab_flashes[1].state,
+            gs.tab_flashes[2].state,
+            gs.tab_flashes[3].state,
+        ];
+        let spec = presentation.sidebar_layout_spec();
+        Some(Self {
+            runtime_ptr: runtime as *const _ as usize,
+            view_revision: projection.view_revision(),
+            radar_anim_picture_gen: presentation
+                .radar()
+                .radar_anim()
+                .map_or(0, |ra| ra.picture_generation()),
+            playfield_revision: crate::app::input::camera::playfield_presentation_authority(
+                state.match_state.sim_runtime,
+            )
+            .1,
+            gadget_bits,
+            tab_flash_states,
+            camera_bits: [
+                input.camera_x().to_bits(),
+                input.camera_y().to_bits(),
+                input.zoom_level().to_bits(),
+            ],
+            sidebar_cursor_bits,
+            render_size: (
+                state.renderer.render_width(screen),
+                state.renderer.render_height(screen),
+            ),
+            comp_size: state.renderer.composition_size(screen),
+            frame_scale_bits: state.renderer.frame_scale(screen).to_bits(),
+            minimap_visible: crate::app::presentation::sidebar_render::minimap_shown(presentation),
+            fonts_fetched: crate::render::text_engine::fetched_fonts(),
+            atlas_growths: presentation.atlases().atlas_growth_published(),
+            side_text: spec.side_text,
+            label_text: spec.label_text,
+            beacons_len: crate::app::match_runtime::beacons::draws(
+                presentation.beacons(),
+                state.match_state.sim_runtime,
+            )
+            .len(),
+            smooth_chrome: crate::app::presentation::sidebar_render::current_sidebar_chrome(
+                state.match_state.as_view(),
+                rules,
+            )
+            .is_some_and(|atlas| atlas.smooth_texture().is_some()),
+            group_credits_digits: state.settings.group_credits_digits(),
+            campaign_faction_colors: state.settings.campaign_faction_colors(),
+        })
+    }
+}
+
 /// Output retained from one production game render.
 ///
 /// The counts are observation-only evidence derived from the same vectors
@@ -297,6 +554,7 @@ pub fn render_game<S>(
     // 1, every draw is the original's.
     let frame_scale = state.renderer.frame_scale(state.frontend.screen);
     let (target_width, target_height) = state.renderer.composition_size(state.frontend.screen);
+    let world_zoom = state.match_state.input.zoom_level() * frame_scale;
     state.renderer.batch_renderer.update_match_camera(
         state.renderer.gpu.queue(),
         [target_width as f32, target_height as f32],
@@ -304,9 +562,11 @@ pub fn render_game<S>(
             state.match_state.input.camera_x(),
             state.match_state.input.camera_y(),
         ],
-        state.match_state.input.zoom_level() * frame_scale,
+        world_zoom,
         frame_scale,
         crate::app::presentation::instances::depth_axis(state.match_state.match_presentation),
+        // VERA's HD art (docs/en/hd-art.md "Smooth shadows").
+        crate::render::hd_art::twins_on(state.renderer.gpu.device(), world_zoom, hd_art_on),
     );
     update_native_z_origin(
         state.platform,
@@ -466,6 +726,22 @@ pub fn render_game<S>(
             || lighting.active_point_lights(),
         );
     }
+    let static_ground_key = StaticGroundKey::from_state(
+        state,
+        vsw,
+        vsh,
+        sandbox,
+        hd_art_on,
+        local_owner.as_deref(),
+    );
+    let cached_ground = {
+        let retained = RetainedDraw::of(state.renderer);
+        match retained.static_ground.take() {
+            Some(cached) if static_ground_key == Some(cached.key) => Some(cached.data),
+            _ => None,
+        }
+    };
+    let static_ground_hit = cached_ground.is_some();
     let mut world = build_instances::build_world_instances(
         state.platform,
         state.config,
@@ -482,6 +758,7 @@ pub fn render_game<S>(
         vsh,
         bracket_palette,
         &cursor_targets,
+        cached_ground,
     );
     // The skip table the bodies just built name, before any of this picture's
     // command buffers (`PassSubmission` submits inside the draw passes).
@@ -573,6 +850,11 @@ pub fn render_game<S>(
                 .as_deref()
                 .into_iter()
                 .flat_map(|frame| frame.scene.alpha_shapes.iter().cloned()),
+        );
+        // VERA's HD art (docs/en/hd-art.md "Smooth shroud").
+        shroud_buf.set_smooth_a(
+            state.renderer.gpu.queue(),
+            crate::render::hd_art::twins_on(state.renderer.gpu.device(), world_zoom, hd_art_on),
         );
         shroud_buf.rebuild_if_needed(
             state.renderer.gpu.device(),
@@ -684,10 +966,13 @@ pub fn render_game<S>(
     }
 
     let world_only_preview = state.platform.capture.world_only_preview();
-    let (ui, sidebar, after_ui) = if world_only_preview {
+    let (ui, sidebar, sidebar_cache_key, sidebar_cache_hit, after_ui) = if world_only_preview {
+        RetainedDraw::of(state.renderer).sidebar = None;
         (
             Default::default(),
-            Default::default(),
+            SidebarInstances::default(),
+            None,
+            false,
             render_started.map(|_| Instant::now()),
         )
     } else {
@@ -728,23 +1013,35 @@ pub fn render_game<S>(
             state.shell_rules,
             state.settings,
         );
-        let sidebar = build_instances::build_sidebar_instances(
-            state.platform,
-            state.renderer,
-            state.frontend.screen,
-            &mut state.match_state,
-            rules_source,
-            state.shell_rules,
-            state.strings,
-            state.settings,
-        );
         build_instances::update_minimap(
             state.config,
             state.renderer,
             &mut state.match_state,
             local_owner.as_deref(),
         );
-        (ui, sidebar, after_ui)
+        let sidebar_cache_key = SidebarCacheKey::from_state(state);
+        let cached_sidebar = {
+            let retained = RetainedDraw::of(state.renderer);
+            match retained.sidebar.take() {
+                Some(cached) if sidebar_cache_key == Some(cached.key) => Some(cached.instances),
+                _ => None,
+            }
+        };
+        let sidebar_cache_hit = cached_sidebar.is_some();
+        let sidebar = match cached_sidebar {
+            Some(instances) => instances,
+            None => build_instances::build_sidebar_instances(
+                state.platform,
+                state.renderer,
+                state.frontend.screen,
+                &mut state.match_state,
+                rules_source,
+                state.shell_rules,
+                state.strings,
+                state.settings,
+            ),
+        };
+        (ui, sidebar, sidebar_cache_key, sidebar_cache_hit, after_ui)
     };
     // Place the drawer only once both the factory queue and client panels
     // have their frame-pixel bounds. Their paint order stays unchanged.
@@ -761,7 +1058,17 @@ pub fn render_game<S>(
     let after_sidebar = render_started.map(|_| Instant::now());
 
     // Phase 6: Upload all instances to GPU buffer pool.
-    let rendered_verdict = upload_to_gpu(state, encoder, &world, &debug, &ui, &sidebar, map_area);
+    let rendered_verdict = upload_to_gpu(
+        state,
+        encoder,
+        &world,
+        &debug,
+        &ui,
+        &sidebar,
+        !sidebar_cache_hit,
+        !static_ground_hit,
+        map_area,
+    );
     let after_upload = render_started.map(|_| Instant::now());
     state
         .match_state
@@ -771,7 +1078,8 @@ pub fn render_game<S>(
 
     // A single immutable upload serves System body slots and the distinct
     // late5FFFA0 vector. Neither phase can rewrite another light's slot.
-    let mut combat_lights = Vec::new();
+    let mut combat_lights = std::mem::take(&mut state.renderer.combat_lights_scratch);
+    combat_lights.clear();
     for layer in &mut world.object_layers {
         layer.light_record_base = combat_lights.len();
         combat_lights.extend_from_slice(&layer.light_records);
@@ -798,6 +1106,7 @@ pub fn render_game<S>(
         &combat_lights,
         world_camera,
     );
+    state.renderer.combat_lights_scratch = combat_lights;
     let after_lights = render_started.map(|_| Instant::now());
     let composition_view = state.renderer.combat_light_renderer.composition_view();
     if !world_only_preview {
@@ -1032,6 +1341,13 @@ pub fn render_game<S>(
     let terrain = &mut state.renderer.terrain_draw_renderer;
     let gpu = &state.renderer.gpu;
     terrain.begin_surface_lines();
+    // VERA's HD art zoomed in draws the lines and points smooth at the
+    // zoomed surface's resolution (docs/en/hd-art.md "Smooth lines").
+    terrain.set_smooth_surface_lines(crate::render::hd_art::twins_on(
+        gpu.device(),
+        viewport.zoom,
+        hd_art_on,
+    ));
     terrain.set_surface_line_subpixel_offset(surface_line_subpixel_offset(viewport, world_camera));
     let laser_draws = lasers
         .draws()
@@ -1174,6 +1490,20 @@ pub fn render_game<S>(
         prepare_surrender,
         draw_surrender,
     );
+    let sidebar_view_revision = sidebar.view_revision;
+    let instance_counts = sidebar.emitted_instance_counts();
+    if let Some(mut key) = sidebar_cache_key {
+        key.radar_anim_picture_gen = state
+            .match_state
+            .match_presentation
+            .radar()
+            .radar_anim()
+            .map_or(0, |ra| ra.picture_generation());
+        RetainedDraw::of(state.renderer).sidebar = Some(CachedSidebar {
+            key,
+            instances: sidebar,
+        });
+    }
     let finished = render_started.map(|_| Instant::now());
     #[cfg(feature = "perf")]
     let encoding_cpu = encoding_cpu.elapsed();
@@ -1243,14 +1573,26 @@ pub fn render_game<S>(
             packed_pieces: packed.pieces,
         }
     };
-    state
-        .match_state
-        .match_presentation
-        .huds_mut()
-        .return_terrain_scratch(std::mem::take(&mut world.terrain));
+    if let Some(key) = static_ground_key {
+        RetainedDraw::of(state.renderer).static_ground = Some(CachedStaticGround {
+            key,
+            data: build_instances::StaticGroundData {
+                terrain: world.terrain,
+                bridge_body_shadow: world.bridge_body_shadow,
+                smudge: world.smudge,
+                smudge_cuts: world.smudge_cuts,
+            },
+        });
+    } else {
+        state
+            .match_state
+            .match_presentation
+            .huds_mut()
+            .return_terrain_scratch(std::mem::take(&mut world.terrain));
+    }
     Ok(GameRenderOutput {
-        instance_counts: sidebar.emitted_instance_counts(),
-        sidebar_view_revision: sidebar.view_revision,
+        instance_counts,
+        sidebar_view_revision,
         rendered_verdict,
         times,
         particle_draws: world.particle_draws,
@@ -1523,6 +1865,7 @@ fn map_border_with_subpixel_margin_covers_shifted_viewport_edges() {
 ///
 /// The pool reuses GPU buffers across frames to avoid per-frame allocation.
 /// Buffer names here must match the keys used in `draw_passes::dispatch_draw_passes`.
+#[allow(clippy::too_many_arguments)]
 fn upload_to_gpu(
     state: &mut GameRenderCtx<'_>,
     encoder: &mut wgpu::CommandEncoder,
@@ -1530,6 +1873,8 @@ fn upload_to_gpu(
     debug: &DebugInstances,
     ui: &UiInstances,
     sidebar: &SidebarInstances,
+    upload_sidebar: bool,
+    upload_static_ground: bool,
     map_area: Option<(f32, f32, f32, f32)>,
 ) -> Option<crate::sim::house_state::HouseOutcomeKind> {
     // A zoomed match draws the battlefield's screen-fixed text below, with
@@ -2085,7 +2430,10 @@ fn upload_to_gpu(
     pool.upload("debug_heightmap", &debug.heightmap);
 
     // Terrain + overlays
-    pool.upload("terrain", &world.terrain.normal);
+    // Static ground streams stay in the pool across frames that reuse them.
+    if upload_static_ground {
+        pool.upload("terrain", &world.terrain.normal);
+    }
     pool.upload("cell_body", &world.cell_bodies);
     pool.upload(
         "building_status_text",
@@ -2097,10 +2445,12 @@ fn upload_to_gpu(
         pool.upload_page("object_layer", layer, &objects.instances);
         pool.upload_page("object_extras", layer, &objects.extras_instances);
     }
-    pool.upload("overlay_bridge_body_shadow", &world.bridge_body_shadow);
-    // Smudges: drawn inside the terrain layer, before the cell bodies,
-    // matching the native per-cell tile-then-smudge dispatch.
-    pool.upload("smudge", &world.smudge);
+    if upload_static_ground {
+        pool.upload("overlay_bridge_body_shadow", &world.bridge_body_shadow);
+        // Smudges: drawn inside the terrain layer, before the cell bodies,
+        // matching the native per-cell tile-then-smudge dispatch.
+        pool.upload("smudge", &world.smudge);
+    }
 
     // Residual effects keep their existing uploads and pass ownership.
     pool.upload("cell_sparkles", &world.cell_sparkles);
@@ -2150,28 +2500,31 @@ fn upload_to_gpu(
     pool.upload_strokes("target_lines", &ui.target_line);
     pool.upload_strokes("factory_rally_second", &ui.factory_rally_second);
 
-    // Sidebar + minimap
-    pool.upload_following("minimap", &sidebar.minimap, ui_camera);
-    pool.upload_following("viewport_rect", &sidebar.viewport_rect, ui_camera);
-    pool.upload_following(
-        "radar_content_boundary",
-        &sidebar.content_boundary,
-        ui_camera,
-    );
-    pool.upload_following("sidebar_chrome", &sidebar.chrome, ui_camera);
-    pool.upload_following("command_bar", &sidebar.command_bar, ui_camera);
-    pool.upload_following("radar_anim", &sidebar.radar_anim, ui_camera);
-    pool.upload_following("sidebar_cameo", &sidebar.cameo, ui_camera);
-    pool.upload_following("sidebar_cameo_hover", &sidebar.cameo_hover, ui_camera);
-    pool.upload_following("sidebar_unavailable", &sidebar.unavailable, ui_camera);
-    pool.upload_following("sidebar_flash", &sidebar.flash, ui_camera);
-    pool.upload_following("sidebar_gclock", &sidebar.gclock, ui_camera);
-    pool.upload_following("sidebar_queue_overlay", &sidebar.queue_overlay, ui_camera);
-    pool.upload_following("sidebar_queue_text", &sidebar.queue_text, text_camera);
-    pool.upload_following("sidebar_label_overlay", &sidebar.label_overlay, ui_camera);
-    pool.upload_following("sidebar_label_text", &sidebar.label_text, text_camera);
-    pool.upload_following("sidebar_cameo_overlay", &sidebar.cameo_overlay, ui_camera);
-    pool.upload_following("sidebar_text", &sidebar.text, text_camera);
+    // Sidebar + minimap (skipped on cached unchanged interpolated frames;
+    // InstanceBufferPool retains the prior buffers intact across frames).
+    if upload_sidebar {
+        pool.upload_following("minimap", &sidebar.minimap, ui_camera);
+        pool.upload_following("viewport_rect", &sidebar.viewport_rect, ui_camera);
+        pool.upload_following(
+            "radar_content_boundary",
+            &sidebar.content_boundary,
+            ui_camera,
+        );
+        pool.upload_following("sidebar_chrome", &sidebar.chrome, ui_camera);
+        pool.upload_following("command_bar", &sidebar.command_bar, ui_camera);
+        pool.upload_following("radar_anim", &sidebar.radar_anim, ui_camera);
+        pool.upload_following("sidebar_cameo", &sidebar.cameo, ui_camera);
+        pool.upload_following("sidebar_cameo_hover", &sidebar.cameo_hover, ui_camera);
+        pool.upload_following("sidebar_unavailable", &sidebar.unavailable, ui_camera);
+        pool.upload_following("sidebar_flash", &sidebar.flash, ui_camera);
+        pool.upload_following("sidebar_gclock", &sidebar.gclock, ui_camera);
+        pool.upload_following("sidebar_queue_overlay", &sidebar.queue_overlay, ui_camera);
+        pool.upload_following("sidebar_queue_text", &sidebar.queue_text, text_camera);
+        pool.upload_following("sidebar_label_overlay", &sidebar.label_overlay, ui_camera);
+        pool.upload_following("sidebar_label_text", &sidebar.label_text, text_camera);
+        pool.upload_following("sidebar_cameo_overlay", &sidebar.cameo_overlay, ui_camera);
+        pool.upload_following("sidebar_text", &sidebar.text, text_camera);
+    }
     pool.upload_following("left_sw_chrome_fill", &left_sw_bar.chrome_fill, ui_camera);
     pool.upload_following("left_sw_chrome_text", &left_sw_bar.chrome_text, ui_camera);
     pool.upload_following("left_sw_cameo", &left_sw_bar.cameo, ui_camera);
@@ -2180,19 +2533,22 @@ fn upload_to_gpu(
     pool.upload_following("left_sw_text", &left_sw_bar.text, ui_camera);
     pool.upload_following("left_sw_badge_fill", &left_sw_bar.badge_fill, ui_camera);
     pool.upload_following("left_sw_badge_text", &left_sw_bar.badge_text, ui_camera);
-    // Phobos SuperWeaponSidebar: screen-fixed, its positions carry the camera.
-    // A whole-map picture carries no screen-anchored UI (`map_picture`).
-    for (key, lane) in [
-        ("sw_sidebar_chrome", &sidebar.sw_sidebar_chrome),
-        ("sw_sidebar_cameo", &sidebar.sw_sidebar_cameo),
-        ("sw_sidebar_darken", &sidebar.sw_sidebar_darken),
-        ("sw_sidebar_gclock", &sidebar.sw_sidebar_gclock),
-        ("sw_sidebar_hover", &sidebar.sw_sidebar_hover),
-        ("sw_sidebar_overlay", &sidebar.sw_sidebar_overlay),
-        ("sw_sidebar_text", &sidebar.sw_sidebar_text),
-    ] {
-        let lane: &[crate::render::batch::SpriteInstance] = if map_picture { &[] } else { lane };
-        pool.upload_following(key, lane, ui_camera);
+    // The superweapon sidebar's lanes come with the sidebar's instances.
+    if upload_sidebar {
+        // Phobos SuperWeaponSidebar: screen-fixed, its positions carry the camera.
+        // A whole-map picture carries no screen-anchored UI (`map_picture`).
+        for (key, lane) in [
+            ("sw_sidebar_chrome", &sidebar.sw_sidebar_chrome),
+            ("sw_sidebar_cameo", &sidebar.sw_sidebar_cameo),
+            ("sw_sidebar_darken", &sidebar.sw_sidebar_darken),
+            ("sw_sidebar_gclock", &sidebar.sw_sidebar_gclock),
+            ("sw_sidebar_hover", &sidebar.sw_sidebar_hover),
+            ("sw_sidebar_overlay", &sidebar.sw_sidebar_overlay),
+            ("sw_sidebar_text", &sidebar.sw_sidebar_text),
+        ] {
+            let lane: &[crate::render::batch::SpriteInstance] = if map_picture { &[] } else { lane };
+            pool.upload_following(key, lane, ui_camera);
+        }
     }
     // VERA `PerFactoryQueues=yes`: the bottom production bar, screen-fixed.
     let bar = per_factory_bar;

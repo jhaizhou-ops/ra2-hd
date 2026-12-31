@@ -1469,7 +1469,7 @@ pub(crate) fn minimap_mouse(
         return;
     }
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     if button == MouseButton::Left
@@ -1493,13 +1493,13 @@ pub(crate) fn minimap_mouse(
         (MouseButton::Left, true)
             if right_click_orders && match_state.input.minimap_press_active() => {}
         #[cfg(any(
-            target_os = "android",
+            native_hud,
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         ))]
         (MouseButton::Left, true)
             if match_state.input.touch_mapper().minimap_drag(
                 match_state.input.cursor_from_touch(),
-                cfg!(target_os = "android"),
+                cfg!(native_hud),
             ) =>
         {
             if crate::app::input::radar::begin_order_press(
@@ -2166,7 +2166,7 @@ pub(crate) fn run_button_command(
 
 /// Apply one deferred action emitted by `app::mobile_hud::step_next_command`.
 #[cfg(any(
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub(crate) fn apply_mobile_hud_dispatch(
@@ -2258,6 +2258,18 @@ pub(crate) fn apply_mobile_hud_dispatch(
                     persistence,
                     settings,
                     command,
+                );
+            }
+            None
+        }
+        // The touch HUD's team key: team `slot` becomes `ids` (none clears
+        // it), as Ctrl and the digit make it of the selection.
+        crate::app::mobile_hud::HudDispatch::AssignTeam { slot, ids } => {
+            if !match_state.is_input_locked() {
+                crate::app::input::dispatch::queue_control_group_assignment(
+                    &mut match_state.sim_runtime,
+                    slot,
+                    ids,
                 );
             }
             None

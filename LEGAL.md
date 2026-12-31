@@ -115,8 +115,8 @@ own artwork (or remove references to them) before distributing.**
 
 The desktop branding PNGs and icons compiled into the Rust executables —
 `src/app/title_bar_logo.png` and `src/app/title_bar_logo@2x.png` (copyright © 2026 Halvor
-Nikolai Rusten), `src/app/vera_icon.png` (contributed by jamesulip, incorporating VERA20K's
-brand artwork), and the desktop launcher's `integrations/launcher/public/assets/title_logo.png`
+Nikolai Rusten), `src/app/app_icon.png` (the Red Alert 2 HD app icon), and the desktop
+launcher's `integrations/launcher/public/assets/title_logo.png`
 and `integrations/launcher/public/assets/vera-online-logo.png` (copyright © 2026 Halvor Nikolai
 Rusten) — remain part of the GPLv3 source tree so the desktop
 programs stay cleanly self-contained under the GPLv3. **However, the GPLv3 grants no trademark or

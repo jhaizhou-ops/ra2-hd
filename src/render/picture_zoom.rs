@@ -224,6 +224,7 @@ impl PictureHdPage {
             width: self.size[0],
             height: self.size[1],
             own_cover: false,
+            hd: None,
         }
     }
 }
@@ -239,13 +240,18 @@ pub fn page_texture(
     PictureHdPage::new(device, queue, page).texture(device, batch)
 }
 
-/// Android / Horizon: submit what the page uploads queued, wait for the GPU to
-/// take it, and (on Android) hand the allocator's freed pages back.
-/// `queue.write_texture` stages a copy of every level it writes, and wgpu frees
-/// the staging buffers only once a submission that carried them has finished:
-/// without this, every page's staging copy (as large as the page again) stays
-/// alive until the frame's first submit.
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+/// Android, iOS, HarmonyOS and Horizon: submit what the page uploads queued,
+/// wait for the GPU to take it, and (but on Horizon) hand the allocator's freed
+/// pages back. `queue.write_texture` stages a copy of every level it writes,
+/// and wgpu frees the staging buffers only once a submission that carried them
+/// has finished: without this, every page's staging copy (as large as the page
+/// again) stays alive until the frame's first submit.
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "horizon",
+    target_env = "ohos"
+))]
 pub fn retire_page_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
     let submission_index = queue.submit(std::iter::empty());
     #[cfg(target_os = "horizon")]
@@ -253,7 +259,7 @@ pub fn retire_page_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
         submission_index,
         timeout: Some(std::time::Duration::from_secs(10)),
     });
-    #[cfg(target_os = "android")]
+    #[cfg(not(target_os = "horizon"))]
     let poll_result = {
         let _ = submission_index;
         device.poll(wgpu::PollType::wait_indefinitely())
@@ -261,6 +267,6 @@ pub fn retire_page_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
     if let Err(error) = poll_result {
         log::warn!("Picture page upload could not wait for the GPU: {error}");
     }
-    #[cfg(target_os = "android")]
+    #[cfg(not(target_os = "horizon"))]
     crate::util::android_memory::release_free_memory();
 }

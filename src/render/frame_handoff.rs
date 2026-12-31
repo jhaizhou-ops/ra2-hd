@@ -23,6 +23,20 @@ use crate::util::time::{Duration, Instant};
 
 type Panic = Box<dyn Any + Send>;
 
+/// Whether a HarmonyOS device hands frames over from the worker thread: a PC
+/// and a tablet do, as the desktops do, saving a PC's main thread about 3 ms a
+/// frame. A phone's driver (Pura X) draws nothing on the battlefield when
+/// frames arrive from another thread, so it hands over inline as iOS does. Set
+/// at launch, before the GPU context exists.
+#[cfg(target_env = "ohos")]
+static OHOS_WORKER: AtomicBool = AtomicBool::new(false);
+
+/// Choose the worker thread for this HarmonyOS device ([`OHOS_WORKER`]).
+#[cfg(target_env = "ohos")]
+pub fn set_ohos_worker(on: bool) {
+    OHOS_WORKER.store(on, Ordering::Relaxed);
+}
+
 struct Shared {
     /// True from a job's send until it finished; every wait's fast path.
     outstanding: AtomicBool,
@@ -38,7 +52,10 @@ impl Shared {
         self.panic.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(any(
+        any(target_os = "android", target_os = "ios"),
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+    )))]
     fn finish(&self, panic: Option<Panic>) {
         let mut slot = self.lock();
         match panic {
@@ -145,18 +162,29 @@ impl FrameHandoff {
         Self { shared, worker }
     }
 
-    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(any(
+        any(target_os = "android", target_os = "ios"),
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+    ))]
     fn start(_shared: &Arc<Shared>) -> Option<Worker> {
         None
     }
 
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(any(
+        any(target_os = "android", target_os = "ios"),
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+    )))]
     fn start(shared: &Arc<Shared>) -> Option<Worker> {
+        #[cfg(target_env = "ohos")]
+        if !OHOS_WORKER.load(Ordering::Relaxed) {
+            return None;
+        }
         let (jobs, inbox) = std::sync::mpsc::channel::<Job>();
         let finished = Arc::clone(shared);
         let thread = std::thread::Builder::new()
             .name("frame-handoff".into())
             .spawn(move || {
+                crate::util::thread_priority::raise_calling_thread();
                 for job in inbox {
                     let run = std::panic::AssertUnwindSafe(|| run_job(job));
                     finished.finish(std::panic::catch_unwind(run).err());
@@ -178,7 +206,10 @@ impl FrameHandoff {
     /// Run `job` on the hand-off thread, after any job before it.
     pub fn send(&self, job: impl FnOnce() + wgpu::WasmNotSend + 'static) {
         self.waiter().wait();
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(any(
+            any(target_os = "android", target_os = "ios"),
+            all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+        )))]
         if let Some(worker) = &self.worker {
             self.shared.outstanding.store(true, Ordering::Release);
             worker
@@ -203,7 +234,10 @@ impl Drop for FrameHandoff {
 
 /// Objective-C objects a job autoreleases outside wgpu's own pools would
 /// otherwise wait for this thread to end.
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(any(
+    any(target_os = "android", target_os = "ios"),
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+)))]
 fn run_job(job: Job) {
     #[cfg(target_os = "macos")]
     objc2::rc::autoreleasepool(|_| job());

@@ -1641,7 +1641,12 @@ pub(crate) fn unit_visitor<'a>(
                         shadow,
                         pieces,
                     );
-                } else if let BodyDraw::Pose(tilt) = body {
+                } else if let BodyDraw::Pose(tilt) = body
+                    // VERA-only: HD art draws a flying aircraft banked or
+                    // pitched as level, its level picture for its heading:
+                    // a pack has no picture of either pose (`hd_units`).
+                    && !(matches!(tilt, PoseTilt::FlyNormal { .. }) && body_ready.is_some())
+                {
                     let key = UnitSpriteKey {
                         type_id: type_str.into(),
                         turret_index,

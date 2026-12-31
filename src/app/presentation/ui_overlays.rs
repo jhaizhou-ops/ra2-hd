@@ -3900,6 +3900,9 @@ pub fn build_software_cursor_instances(
     if !software_cursor_active || !match_state.input.cursor_visibility().is_visible() {
         return (Vec::new(), None);
     }
+    if crate::app::input::hardware_cursor::finger_hides_cursor(&match_state.input) {
+        return (Vec::new(), None);
+    }
     let Some(id) = active_cursor_id(
         platform,
         config,
@@ -3983,12 +3986,17 @@ pub fn build_software_cursor_instances(
 }
 
 /// The texture of the frame a draw's cursor sprite was built from.
-pub(crate) fn software_cursor_texture(
-    presentation: &MatchPresentationState,
+pub(crate) fn software_cursor_texture<'a>(
+    renderer: &RendererState,
+    presentation: &'a MatchPresentationState,
     draw: SoftwareCursorDraw,
-) -> Option<&BatchTexture> {
-    let cursor = presentation.atlases().software_cursor()?;
-    Some(&cursor.get(draw.id)?.frames.get(draw.frame)?.texture)
+) -> Option<&'a BatchTexture> {
+    presentation.atlases().software_cursor()?.texture(
+        &renderer.gpu,
+        &renderer.batch_renderer,
+        draw.id,
+        draw.frame,
+    )
 }
 
 fn status_entity_visible_plain(

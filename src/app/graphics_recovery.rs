@@ -251,8 +251,6 @@ impl App {
         if crate::util::ra2_launch::enabled() {
             let cursor = state.process_assets.manager().and_then(|assets| {
                 crate::render::cursor_atlas::build_ra2_shell_cursor(
-                    &gpu,
-                    &parts.batch_renderer,
                     assets,
                     state.process_assets.shell_cursor_picture_sizes(),
                 )

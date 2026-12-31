@@ -478,7 +478,7 @@ fn load(request: &Request) -> Option<Ready> {
     );
     let read_layer = |layer: usize, name: &str| {
         let path = dir.join(format!("{name}.png"));
-        let base = super::hd_loader::read_picture(&path, [MATERIAL_SIDE; 2])?;
+        let base = super::hd_loader::read_picture(&path, &[[MATERIAL_SIDE; 2]])?;
         let chain = with_levels(base, MATERIAL_SIDE, MATERIAL_LEVELS);
         for (level, texels) in chain.iter().skip(skip as usize).enumerate() {
             write(&materials, level as u32, layer as u32, [side >> level; 2], texels);
@@ -500,7 +500,7 @@ fn load(request: &Request) -> Option<Ready> {
     }
     let waves_size = [WAVES_SIDE; 2];
     let waves = texture("HD ground waves", waves_size, 1, WAVES_LEVELS, unorm);
-    let base = super::hd_loader::read_picture(&dir.join("waves.png"), waves_size)?;
+    let base = super::hd_loader::read_picture(&dir.join("waves.png"), &[waves_size])?;
     for (level, texels) in with_levels(base, WAVES_SIDE, WAVES_LEVELS)
         .iter()
         .enumerate()

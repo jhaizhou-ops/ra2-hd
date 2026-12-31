@@ -49,6 +49,11 @@ pub fn install(hooks: Hooks) -> bool {
     HOOK.set(hooks).is_ok()
 }
 
+/// Whether the platform installed its pickers.
+pub fn installed() -> bool {
+    HOOK.get().is_some()
+}
+
 /// Ask the platform to show the picker for `pick`.
 ///
 /// `true` means the picker opened and its answer will arrive later; `false`

@@ -32,6 +32,37 @@ fn parse_env(text: &str) -> Option<(bool, bool)> {
     }
 }
 
+static INTERFACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this frame's interface draws its HD art pack pictures
+/// (`render::interface_picture::find_in_pack`): HD art is on
+/// (`app::state::hd_art_on`). Written once a frame by `app::frame`, before
+/// anything draws, so the switch flips the interface with the battlefield.
+pub fn set_interface(on: bool) {
+    INTERFACE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_interface`]'s value for this frame.
+pub(crate) fn interface() -> bool {
+    INTERFACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process draws a tactical capture (`app::diagnostics::tactical_capture`),
+/// which steps the game far faster than real time: its HD pictures are read
+/// and decoded as they are drawn rather than by background workers that
+/// would lag behind (`hd_art::read_at_once`). Set once, before the match.
+pub fn set_capture() {
+    CAPTURE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process draws a tactical capture: [`set_capture`] or a
+/// [`capture_zoom`].
+pub(crate) fn capture() -> bool {
+    CAPTURE.load(std::sync::atomic::Ordering::Relaxed) || capture_zoom().is_some()
+}
+
 /// `VERA20K_HD_CAPTURE_ZOOM=<percent>` holds the wheel zoom at that percent
 /// (50 to 400 for HD captures) for this process. Tactical captures have no wheel gesture;
 /// this lets them show the HD art. Presentation only: the camera's zoom never

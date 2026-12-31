@@ -9,8 +9,6 @@
 //! Any window other than the two sizes gamemd's shell runs at shows it fitted
 //! like the menus, so it lines up with the menu that follows it.
 //!
-//! It also carries VERA20K's own legal notice, which gamemd's splash lacks; see
-//! [`legal_notice`].
 
 use crate::util::time::{Duration, Instant};
 
@@ -93,22 +91,6 @@ const BRAND_FALLBACK: &str = "WESTWOOD STUDIOS\u{99} IS AN ELECTRONIC ARTS\u{99}
 const LOADING_KEY: &str = "GUI:LoadingEx";
 const LOADING_FALLBACK: &str = "Loading...";
 
-/// VERA20K's GPLv3 "Appropriate Legal Notices" (sections 0 and 5(d)): the
-/// copyright, the right to share under the license, no warranty, and where to
-/// read the license and get the source (a release build names its commit;
-/// build.rs), in the language in use. Drawn bottom left. Because the program
-/// shows them, modified versions must keep showing such a notice. The Bink
-/// decoder and the sidebar's xBR scaler, ported from FFmpeg, are under the GPLv3
-/// too, as section 3 of FFmpeg's LGPL 2.1 allows, so FFmpeg's copyright needs no
-/// line of its own here.
-fn legal_notice() -> [String; 3] {
-    [
-        crate::i18n::tr("VERA:LegalCopyright"),
-        crate::i18n::tr("VERA:LegalShare"),
-        crate::i18n::tr_fill("VERA:LegalSource", &[("source", &env!("VERA20K_SOURCE"))]),
-    ]
-}
-
 /// The minimum on-screen hold, anchored at the first successful present.
 ///
 /// Native anchors its timestamp *after* the blit and lets the rules/type
@@ -141,6 +123,10 @@ pub struct StartupSplashPresentation {
     /// The text in composition pixels, drawn over the art at the current surface size.
     lines: Vec<SplashLine>,
     hold: VisibleHold,
+    /// VERA: the wide picture drawn in place of the art and its captions,
+    /// as a loading screen's (docs/en/widescreen.md), named after the shape:
+    /// `loading__glslmd.png`. Only "Loading..." is drawn over it.
+    wide: Option<crate::render::movie_backdrop::MovieBackdrop>,
 }
 
 /// One line of splash text with its top-left in composition pixels.
@@ -170,12 +156,18 @@ impl StartupSplashPresentation {
         let ([width, height], _) = splash_placement(client_width, client_height);
         let rgba =
             compose_startup_splash(assets, width as usize, height as usize, yr_original_style)?;
-        let lines = splash_lines(csf, font, width as i32, height as i32);
         let texture = batch.create_texture(gpu, &rgba, width, height);
+        let shape = splash_art(yr_original_style).shape_for_width(width);
+        let wide = wide_picture(gpu, batch, assets, shape);
+        let lines = match wide {
+            Some(_) => vec![loading_line(csf)],
+            None => splash_lines(csf, font, width as i32, height as i32),
+        };
         Ok(Self {
             texture,
             lines,
             hold: VisibleHold::default(),
+            wide,
         })
     }
 
@@ -241,7 +233,9 @@ pub fn render_and_present(
     let draws = splash.map(|splash| {
         // The window can enter fullscreen while the startup logo is playing.
         // Fit both art and text to the surface this pass actually presents.
-        let (_, placement) = splash_placement(gpu.config().width, gpu.config().height);
+        let (width, height) = (gpu.config().width, gpu.config().height);
+        let (_, placement) = splash_placement(width, height);
+        let window = RectPx::new(0, 0, width as i32, height as i32);
         let art = SpriteInstance {
             position: [placement.x as f32, placement.y as f32],
             size: [placement.w as f32, placement.h as f32],
@@ -250,16 +244,23 @@ pub fn render_and_present(
             alpha: 1.0,
             ..SpriteInstance::default()
         };
-        [
-            TexturedDraw {
+        let art = match &splash.wide {
+            Some(picture) => TexturedDraw {
+                texture: picture.batch_texture(),
+                // Over the whole window, cut to its shape: the picture is the
+                // whole screen, with no frame to keep at its edges.
+                instances: vec![picture.instance(window, 0.0)],
+            },
+            None => TexturedDraw {
                 texture: &splash.texture,
                 instances: vec![art],
             },
-            TexturedDraw {
-                texture: font.atlas(),
-                instances: splash.text_instances(font, placement),
-            },
-        ]
+        };
+        let text = TexturedDraw {
+            texture: font.atlas(),
+            instances: splash.text_instances(font, placement),
+        };
+        [art, text]
     });
     let targets = (&presenter.source_render_view(), depth);
     let label = "Retail Startup Splash Composition";
@@ -287,6 +288,29 @@ pub fn render_and_present(
     let _ = gpu.queue().submit(std::iter::once(encoder.finish()));
     output.present(gpu.queue());
     Ok(true)
+}
+
+/// VERA: the wide picture for the splash `shape`, found as a loading
+/// screen's is (`app::loading::pump::wide_loading_picture`): the selected
+/// mod's, or else the player's own beside VERA.INI. A mod folder's own art
+/// is another picture than the player's.
+fn wide_picture(
+    gpu: &GpuContext,
+    batch: &BatchRenderer,
+    assets: &AssetManager,
+    shape: &str,
+) -> Option<crate::render::movie_backdrop::MovieBackdrop> {
+    let folder = match crate::render::movie_backdrop::mod_picture_folder() {
+        Some(folder) => folder,
+        None if assets.from_mod_folder(shape) => return None,
+        None => {
+            let config = crate::util::config::GameConfig::load().ok()?;
+            config.paths.settings_dir().to_path_buf()
+        }
+    };
+    // The splash's art is the same file in RA2 mode (`RA2_SPLASH` is the
+    // unsuffixed original either way), so its picture takes no `_ra2` name.
+    crate::render::movie_backdrop::MovieBackdrop::loading(gpu, batch, &folder, shape, false)
 }
 
 // The compressed file limit alone does not bound the decoded image. This
@@ -455,7 +479,7 @@ impl HorizonStartupProgress {
             return Ok(false);
         };
 
-        self.font.begin_frame(gpu.device(), batch);
+        self.font.begin_frame(gpu.device(), batch, false);
 
         let w = gpu.config().width as f32;
         let h = gpu.config().height as f32;
@@ -857,7 +881,6 @@ fn splash_lines(
 ) -> Vec<SplashLine> {
     let copyright = csf_text(csf, COPYRIGHT_KEY, COPYRIGHT_FALLBACK);
     let brand = csf_text(csf, BRAND_KEY, BRAND_FALLBACK);
-    let loading = csf_text(csf, LOADING_KEY, LOADING_FALLBACK);
 
     let row = 3 + font.cell_height() as i32;
     let first_bottom_y = client_height - 40;
@@ -874,26 +897,18 @@ fn splash_lines(
         line(&copyright, right(&copyright), first_bottom_y),
         line(&brand, right(&brand), second_bottom_y),
     ];
-    let notices = legal_notice();
-    let clear_of_ea_lines = |top: i32| {
-        notices.iter().enumerate().all(|(index, notice)| {
-            let y = top + index as i32 * row;
-            ea_lines
-                .iter()
-                .all(|ea| ea.y != y || 10 + width(notice) + 10 <= ea.x)
-        })
-    };
-    let mut top = second_bottom_y - (notices.len() as i32 - 1) * row;
-    while !clear_of_ea_lines(top) {
-        top -= row;
-    }
-
     let mut lines = Vec::from(ea_lines);
-    lines.push(line(&loading, 10, 10));
-    for (index, notice) in notices.iter().enumerate() {
-        lines.push(line(notice, 10, top + index as i32 * row));
-    }
+    lines.push(loading_line(csf));
     lines
+}
+
+/// "Loading..." at the composition's top left.
+fn loading_line(csf: Option<&CsfFile>) -> SplashLine {
+    SplashLine {
+        text: csf_text(csf, LOADING_KEY, LOADING_FALLBACK),
+        x: 10,
+        y: 10,
+    }
 }
 
 fn centered_offset(client_extent: i32, art_extent: i32) -> i32 {
@@ -977,50 +992,6 @@ mod tests {
             for aspect in [1.0 / 1024.0, 1.0, 32.0, 1024.0] {
                 let [w, h] = progress_icon_size(bar, 2.0, aspect);
                 assert!(w >= 1.0 && w <= bar && h >= 1.0 && h <= 176.0);
-            }
-        }
-    }
-
-    /// VERA20K's notice fills the bottom left down to the brand's row in place
-    /// of gamemd's trademark lines; "Loading..." stays top left.
-    #[test]
-    fn legal_notice_fills_the_bottom_left_down_to_the_brands_row() {
-        let font = crate::render::bit_font::tests::make_test_font(&[], 4);
-        let lines = splash_lines(None, &font, 800, 600);
-        let mut left: Vec<_> = lines
-            .iter()
-            .filter(|line| line.x == 10)
-            .map(|line| (line.text.as_str(), line.y))
-            .collect();
-        left.sort_by_key(|&(_, y)| y);
-
-        let [copyright, share, source] = legal_notice();
-        assert_eq!(
-            left,
-            [
-                (LOADING_FALLBACK, 10),
-                (copyright.as_str(), 540),
-                (share.as_str(), 560),
-                (source.as_str(), 580),
-            ]
-        );
-    }
-
-    /// At 640x480 the share line would run into EA's copyright on its row, so
-    /// the notice moves up until each of its lines keeps 10 px clear of EA's.
-    #[test]
-    fn legal_notice_moves_up_rather_than_run_into_eas_lines() {
-        let font = crate::render::bit_font::tests::make_test_font(&[], 4);
-        let lines = splash_lines(None, &font, 640, 480);
-        let find = |text: &str| lines.iter().find(|line| line.text == text).expect(text);
-
-        let ea_copyright = find(COPYRIGHT_FALLBACK);
-        let [_, share, _] = legal_notice();
-        assert!(find(&share).y < ea_copyright.y);
-        for ea in [ea_copyright, find(BRAND_FALLBACK)] {
-            for notice in lines.iter().filter(|line| line.x == 10 && line.y == ea.y) {
-                let end = notice.x + font.text_width(&notice.text) as i32;
-                assert!(end + 10 <= ea.x, "{} runs into {}", notice.text, ea.text);
             }
         }
     }

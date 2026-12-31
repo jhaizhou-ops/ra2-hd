@@ -198,8 +198,6 @@ pub(super) fn hotspot(cursor: &MouseCursor) -> CursorHotspot {
 /// with its main set and, when it has radar frames, its radar set, keyed by
 /// [`CursorId::Ares`]. Frames shared by several entries share one texture.
 pub fn build_ares_software_cursor(
-    gpu: &GpuContext,
-    batch: &BatchRenderer,
     asset_manager: &AssetManager,
     cursors: &MouseCursors,
     sizes: crate::render::interface_picture::PictureSizes<'_>,
@@ -223,7 +221,7 @@ pub fn build_ares_software_cursor(
                 .filter_map(|frame| {
                     frames
                         .entry(frame)
-                        .or_insert_with(|| build_cursor_frame(gpu, batch, &art, frame))
+                        .or_insert_with(|| build_cursor_frame(&art, frame))
                         .clone()
                 })
                 .collect();
@@ -255,6 +253,7 @@ pub fn build_ares_software_cursor(
         ares: true,
         art,
         art_id: next_art_id(),
+        hd: None,
     })
 }
 

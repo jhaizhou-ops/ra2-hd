@@ -2566,7 +2566,15 @@ pub(crate) fn render(
         && let Some(cursor) = given.presentation.shell_cursor()
         && let Some(sequence) = cursor.get(crate::app::types::CursorId::Default)
     {
-        if let (Some(frame), Some(first)) = (sequence.frames.get(index), sequence.frames.first()) {
+        if let (Some(frame), Some(texture)) = (
+            sequence.frames.get(index),
+            cursor.texture(
+                &renderer.gpu,
+                &renderer.batch_renderer,
+                crate::app::types::CursorId::Default,
+                index,
+            ),
+        ) {
             let instance = SpriteInstance {
                 position: [at[0] - sequence.hotspot[0], at[1] - sequence.hotspot[1]],
                 size: [frame.width, frame.height],
@@ -2578,7 +2586,7 @@ pub(crate) fn render(
                 ..Default::default()
             };
             draws.push(TexturedDraw {
-                texture: &first.texture,
+                texture,
                 instances: vec![instance],
             });
         }
@@ -4962,7 +4970,15 @@ fn render_remastered(
         && let Some(cursor) = given.presentation.shell_cursor()
         && let Some(sequence) = cursor.get(crate::app::types::CursorId::Default)
     {
-        if let (Some(frame), Some(first)) = (sequence.frames.get(index), sequence.frames.first()) {
+        if let (Some(frame), Some(texture)) = (
+            sequence.frames.get(index),
+            cursor.texture(
+                &renderer.gpu,
+                &renderer.batch_renderer,
+                crate::app::types::CursorId::Default,
+                index,
+            ),
+        ) {
             let instance = SpriteInstance {
                 position: [at[0] - sequence.hotspot[0], at[1] - sequence.hotspot[1]],
                 size: [frame.width, frame.height],
@@ -4974,7 +4990,7 @@ fn render_remastered(
                 ..Default::default()
             };
             draws.push(TexturedDraw {
-                texture: &first.texture,
+                texture,
                 instances: vec![instance],
             });
         }

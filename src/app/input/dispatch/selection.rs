@@ -91,7 +91,8 @@ pub fn is_ctrl_held(input: &MatchInputState) -> bool {
 /// Used in order resolution to detect Alt+Ctrl = attack-move (NOT force-fire),
 /// matching gamemd's `What_Action_OnCell` Alt-overrides-Ctrl rule.
 pub fn is_alt_held(input: &MatchInputState) -> bool {
-    input.hotkey_modifiers().alt_key()
+    // The touch HUD's force-move button holds it for one order.
+    input.hotkey_modifiers().alt_key() || input.touch_force_move()
 }
 
 /// Use the one input order while its revision and rules still apply.

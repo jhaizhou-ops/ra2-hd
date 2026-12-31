@@ -1301,16 +1301,20 @@ pub fn begin(paths: &PathsConfig, switch: Option<&ModSwitch>, hidden: bool) -> M
         match claim(&record, &active.folder) {
             Ok(Claim::Held(held)) => mods.record = Some(held),
             Ok(Claim::Elsewhere) => {}
+            // The HD build's mod is the game's own art, not an add-on to
+            // leave out: a start that died (a phone ends an app past its
+            // memory, a debugger stops it) does not make the next play
+            // without it. The record starts over with this start.
             Ok(Claim::Died) => {
                 log::warn!(
-                    "Mod {} did not finish its last start; playing without it once",
+                    "Mod {} did not finish its last start; starting with it again",
                     active.folder
                 );
-                mods.notice = Some(crate::i18n::tr_fill(
-                    "VERA:ModSkipped",
-                    &[("mod", &active.title)],
-                ));
-                return mods;
+                match claim(&record, &active.folder) {
+                    Ok(Claim::Held(held)) => mods.record = Some(held),
+                    Ok(_) => {}
+                    Err(error) => log::warn!("Could not keep {}: {error}", record.display()),
+                }
             }
             // Without the record the mod still plays; only the way out of a
             // mod that stops start-up is missing.
@@ -1633,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mod_whose_last_start_died_is_skipped_once() {
+    fn a_mod_whose_last_start_died_plays_again() {
         let (root, paths) = settings("record");
         let record = root.join(START_RECORD);
 
@@ -1655,13 +1659,13 @@ mod tests {
                 .is_none()
         );
 
-        // The first copy dies before the menu: the next start is without the
-        // mod, once.
+        // The first copy dies before the menu: the next start still plays
+        // the mod, with no notice, and holds the record anew.
         drop((first, beside));
         assert_eq!(std::fs::read_to_string(&record).unwrap(), "Winter War");
         let second = begin(&paths, None, false);
-        assert!(second.active.is_none() && second.notice.is_some());
-        assert!(!record.exists());
+        assert!(second.active.is_some() && second.notice.is_none() && second.record.is_some());
+        second.record.unwrap().clear();
         let third = begin(&paths, None, false);
         assert!(third.active.is_some());
 

@@ -611,7 +611,7 @@ mod tests {
 
         let mut render_case = |name: &str, shell_box: &ShellBox, noto: bool| -> ModalDraw {
             bit_font.set_noto(noto);
-            bit_font.begin_frame(gpu.device(), &batch);
+            bit_font.begin_frame(gpu.device(), &batch, false);
             let parts = skirmish_parts(shell_box, (800, 600));
             let mut dialogs = DialogController::default();
             let root = dialogs

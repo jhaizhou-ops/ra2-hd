@@ -39,9 +39,10 @@ struct Camera {
 // error short of 1.0 stay on the pixel-exact path (matches hd_art::ZOOM_SLACK).
 const ZOOM_EXACT_MIN: f32 = 1.0 - 1e-4;
 
-// The deepest level an HD twin can have (`hd_terrain::MAX_LEVELS`); the
-// sampler stops at the last one it has.
-const TWIN_LAST_LEVEL: f32 = 4.0;
+// The deepest level an HD twin can have (`hd_terrain::TWIN_SCALE` down to
+// 1x, then `hd_terrain::MAX_PAGE_LEVELS`); the sampler stops at the last one
+// it has.
+const TWIN_LAST_LEVEL: f32 = 5.0;
 
 struct Instance {
     @location(0) position: vec2f,
@@ -125,7 +126,7 @@ fn vs_main(
 }
 
 
-// RA2_DEBUG_DEPTH_VIEW (camera.pad1 > 0.5): depth as grey, wrapping every
+// RA2_DEBUG_DEPTH_VIEW (camera.pad1 flag 1): depth as grey, wrapping every
 // 128 world rows, so depth ordering can be read off a screenshot.
 fn debug_depth_color(depth: f32) -> vec4f {
     let rows: f32 = world_row_from_native_depth(depth,
@@ -201,7 +202,7 @@ fn fs_main(input: VertexOutput) -> FragOutput {
         }
         // The colour, at the level whose texels match the target's pixels
         // (log2 of the twin texels a target pixel spans), kept off the
-        // neighbouring slots. An unscaled tile spans two texels but for a
+        // neighbouring slots. An unscaled tile spans a whole level but for a
         // rounding error, which must not count as the next level: that one
         // keeps further off the tile's own corners.
         let dims = vec2f(page_size);
@@ -300,7 +301,7 @@ fn fs_main(input: VertexOutput) -> FragOutput {
         color.a,
     );
     output.depth = frag_depth;
-    if (camera.pad1 > 0.5) {
+    if ((u32(camera.pad1) & 1u) != 0u) {
         output.color = debug_depth_color(frag_depth);
     }
     return output;

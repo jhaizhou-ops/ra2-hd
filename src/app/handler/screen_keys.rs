@@ -818,7 +818,7 @@ impl App {
                 &state.renderer.bit_font,
                 &mut state.frontend.skirmish_shell_state,
                 &mut state.dialogs,
-                code,
+                Some(code),
                 event.text.as_deref(),
             ))
             || !in_game

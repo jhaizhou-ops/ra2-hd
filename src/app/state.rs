@@ -45,6 +45,10 @@ pub(crate) struct AppState {
     pub(crate) audio: crate::app::audio_runtime::AppAudioRuntime,
     /// Save repository, cached listing, and last save/load metadata.
     pub(crate) persistence: crate::app::persistence::PersistenceState,
+    /// HarmonyOS: the prepared save whose sprite atlas is drawing between
+    /// frames (`persistence::commands::pump_saved_game_load`).
+    #[cfg(target_env = "ohos")]
+    pub(crate) preparing_load: Option<crate::app::persistence::commands::PreparingSavedLoad>,
     /// The player's saved options (`VERA.INI`'s Options/Video/Audio
     /// profile). UI, window, render and audio state are projections of this
     /// one retained value; it changes only through its own operations.

@@ -431,7 +431,7 @@ fn strip_entries<'a>(
 /// caller writes their drawn state (`SidebarModel::apply_cameo_draw_state`).
 #[cfg_attr(
     not(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     )),
     expect(dead_code, reason = "only the touch HUD lists whole strips")

@@ -718,16 +718,12 @@ pub(crate) fn finish_presentation_assets(
     // (`render::cursor_atlas`, hook 0x5BDC8C).
     let software_cursor = if crate::app::input::ares_cursor::draws_through_list(rules) {
         crate::render::cursor_atlas::build_ares_software_cursor(
-            gpu,
-            batch,
             asset_manager,
             rules.ares_mouse_cursors(),
             crate::render::interface_picture::PictureSizes::Art(rules.art()),
         )
     } else {
         crate::render::cursor_atlas::build_software_cursor(
-            gpu,
-            batch,
             asset_manager,
             crate::render::interface_picture::PictureSizes::Art(rules.art()),
         )

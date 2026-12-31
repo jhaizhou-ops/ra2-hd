@@ -5,6 +5,8 @@
 //! own squares light exactly its pixels, and squeezed narrower, shrunk or off
 //! the grid they still light whole ones. A drawn glyph then scales evenly to
 //! the window, each native pixel the same block of window pixels.
+//! (With VERA's HD art on, glyphs draw smooth instead:
+//! `TextEngine::set_smooth`.)
 
 use std::collections::HashSet;
 use std::ops::Range;

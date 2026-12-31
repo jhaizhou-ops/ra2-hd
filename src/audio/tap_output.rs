@@ -36,8 +36,13 @@ use super::speaker_gate::speaker_gain;
 /// stalled dashboard pump never truncates live audio, shallow enough that a
 /// resumed pump does not replay stale sound.
 const RING_FRAMES: usize = 1 << 15;
-/// Device period, the SFX low-latency value (see `sfx_buffer_frames`).
-const PERIOD_FRAMES: u32 = 512;
+/// Device period, the SFX low-latency value (see `sfx_buffer_frames`); about
+/// 20 ms on a phone or tablet, half the wake-ups for the battery.
+const PERIOD_FRAMES: u32 = if cfg!(any(target_os = "android", target_os = "ios")) {
+    1024
+} else {
+    512
+};
 /// Channels in the mix. The device may have more or fewer; the callback folds
 /// the stereo mix into whatever the device takes.
 const MIX_CHANNELS: u16 = 2;

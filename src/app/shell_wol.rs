@@ -1623,7 +1623,7 @@ pub fn wol_pointer(
 /// Back: a popup cancels first, the Options and Quick Match pages close as
 /// their backs do, the chat view returns to the games, and the games leave
 /// to the welcome page.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub fn back_pressed(
     owners: &mut WolShellOwners<'_>,
     rt: &mut WolRuntime<'_>,
@@ -1675,7 +1675,7 @@ pub fn back_pressed(
 
 /// The pointer still reads as over the control BACK came from; move it off
 /// so the status line's next paint is empty.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 fn clear_back_help(
     wol: Option<&mut WolVisit>,
     chrome: &mut crate::app::frontend::shell_chrome::ShellChromeOwner,

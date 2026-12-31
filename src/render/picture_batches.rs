@@ -76,7 +76,12 @@ impl BufferedPictureFrames {
 impl PictureBatch {
     /// Target working set for decoded frames and their compositing canvases.
     /// A single larger animation runs alone.
+    /// HarmonyOS phones hold a few of these batches without strain; a larger
+    /// one gives its decoding threads more files side by side.
+    #[cfg(not(target_env = "ohos"))]
     pub const DECODE_BUDGET: u64 = 48 << 20;
+    #[cfg(target_env = "ohos")]
+    pub const DECODE_BUDGET: u64 = 192 << 20;
 
     pub fn plan(
         frames: Vec<(PictureFrameId, &PictureSource)>,
@@ -132,7 +137,7 @@ impl PictureBatch {
     }
 
     pub fn draw(self) -> PreparedPictures {
-        let decoded = crate::sim::parallel::map(&self.0, |file| {
+        let decoded = crate::sim::parallel::map_wide(&self.0, |file| {
             let canvas = file.source.decl.size.map(|s| s.map(i32::unsigned_abs));
             GamePictureFrames::stream(file.bytes.clone(), canvas)
                 .map(std::sync::Arc::new)

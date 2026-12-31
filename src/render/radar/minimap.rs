@@ -627,7 +627,7 @@ impl MinimapRenderer {
         let fog_generation = if full_visibility {
             0
         } else {
-            fog.view_generation()
+            fog.effective_view_generation(local_owner)
         };
         let visibility_owner = local_owner;
         let previous_border = std::mem::take(&mut self.previous_border_pixels);
@@ -636,8 +636,19 @@ impl MinimapRenderer {
                 .compositor
                 .hd()
                 .is_some_and(|hd| !hd.has_cached_visibility());
+        let dot_only_tick_unchanged = if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) {
+            let has_live_beacons = beacons.is_some_and(|(_, draws)| !draws.is_empty());
+            sim_tick == self.last_sim_tick
+                || (self.last_sim_tick != u64::MAX
+                    && sim_tick.saturating_sub(self.last_sim_tick) < 4
+                    && !has_live_beacons
+                    && !self.radar_events.has_live_activity()
+                    && !self.radar_tracker.has_action40_building_tail_pending())
+        } else {
+            sim_tick == self.last_sim_tick
+        };
         if !needs_hd_seed
-            && sim_tick == self.last_sim_tick
+            && dot_only_tick_unchanged
             && fog_generation == self.last_fog_generation
             && visibility_owner == self.last_visibility_owner
             && self.radar_terrain_backlog.generation() == self.last_radar_terrain_dirty_generation

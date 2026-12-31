@@ -80,6 +80,28 @@ pub fn draw_clipped<'a>(
     }
 }
 
+/// Same as [`draw_clipped`], drawing sub-ranges out of a single shared buffer.
+pub fn draw_clipped_ranges<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    batch: &'a BatchRenderer,
+    font: &'a BatchTexture,
+    texts: &[ShellTextDraw],
+    buffer: &'a wgpu::Buffer,
+    ranges: &[(u32, u32)],
+    (width, height): (u32, u32),
+) {
+    for (text, &(start, count)) in texts.iter().zip(ranges) {
+        if count == 0 {
+            continue;
+        }
+        let Some(clip) = text.scissor.within(width, height) else {
+            continue;
+        };
+        pass.set_scissor_rect(clip.x, clip.y, clip.w, clip.h);
+        batch.draw_with_buffer_passthrough_range(pass, font, buffer, start, count);
+    }
+}
+
 /// Pixel rect input to `draw_in_rect_scaled` -- width/height in screen pixels.
 #[derive(Copy, Clone, Debug)]
 pub struct TextRect {

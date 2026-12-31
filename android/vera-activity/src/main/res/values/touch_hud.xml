@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hud_chat">Chat</string>
+    <string name="hud_alert">Alert</string>
+    <string name="hud_base">Base</string>
+    <string name="hud_confirm">Confirm</string>
+    <string name="hud_cancel">Cancel</string>
+    <string name="hud_select_all_type">Same type</string>
+    <string name="hud_select">Select</string>
+    <string name="hud_close">Close</string>
+    <string name="hud_structures">Build</string>
+    <string name="hud_defences">Defense</string>
+    <string name="hud_infantry">Infantry</string>
+    <string name="hud_vehicles">Vehicle</string>
+    <string name="hud_aircraft">Aircraft</string>
+    <string name="hud_naval">Naval</string>
+    <string name="hud_power_values">Power %1$d / %2$d</string>
+    <string name="hud_empty">Nothing available</string>
+    <string name="hud_ready">Ready</string>
+    <string name="hud_held">On hold</string>
+    <string name="hud_repair_selected">Repair selected building</string>
+    <string name="hud_sell_selected">Sell selected building</string>
+    <string name="hud_primary">Make primary factory</string>
+    <string name="hud_force_fire">Force fire</string>
+    <string name="hud_force_move">Force move</string>
+    <string name="hud_waypoint">Waypoints</string>
+    <string name="hud_stop">Stop</string>
+    <string name="hud_guard">Guard</string>
+    <string name="hud_deploy">Deploy</string>
+    <string name="hud_scatter">Scatter</string>
+    <string name="hud_make_team">Make team</string>
+    <string name="hud_join">Join</string>
+    <string name="hud_disband">Disband</string>
+    <string name="hud_team_number">Team %1$d</string>
+    <string name="hud_deselect">Deselect</string>
+    <string name="hud_health_values">Health %1$d / %2$d</string>
+    <string name="hud_send">Send</string>
+    <string name="hud_money">$%1$,d</string>
+    <string name="hud_price">$%1$d</string>
+</resources>

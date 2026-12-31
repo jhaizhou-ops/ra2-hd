@@ -21,6 +21,10 @@
 //! still lights whole pixels.
 //! Noto prefers the bundled faces and rasterizes their coverage at display size.
 //!
+//! VERA's HD art draws them smooth at the window's pixels instead, GAME.FNT's
+//! letters as the bundled fonts' in the same places
+//! ([`TextEngine::set_smooth`]; docs/en/hd-art.md "Smooth text").
+//!
 //! Presentation only: nothing here reaches the simulation.
 
 mod atlas;
@@ -43,7 +47,7 @@ use parley::{
 use crate::render::batch::{BatchRenderer, BatchTexture, SpriteInstance};
 
 pub use atlas::SUBPIXEL_STEPS;
-use atlas::{GlyphAtlas, GlyphKey, SIZE_STEPS};
+use atlas::{GlyphAtlas, GlyphKey, SIZE_STEPS, SQUEEZE_STEPS};
 use fonts::{BASELINE, CJK_WEIGHT, LATIN_WEIGHT, LATIN_WIDTH_PERCENT, OTHER_WEIGHT, TextClass};
 
 /// How far a text is squeezed to fit the box it draws in: narrower letters,
@@ -159,6 +163,16 @@ pub struct TextEngine {
     original_source: Option<Arc<fnt_font::FaceSource>>,
     /// GAME.FNT's slot and the glyph each of its code points draws with.
     original_slot: Option<u16>,
+    /// The character each GAME.FNT glyph draws, for its smooth stand-in.
+    original_chars: HashMap<u16, char>,
+    /// Glyphs draw smooth at the window's pixels ([`Self::set_smooth`]).
+    smooth: bool,
+    /// Each GAME.FNT glyph's smooth stand-in; `None` where no bundled font
+    /// draws its character. Laid out as text is, so it starts over with the
+    /// layouts (a font arrived, the language changed).
+    stand_ins: HashMap<u16, Option<StandIn>>,
+    /// Glyph advances by font slot, coordinates, glyph and size bits.
+    advances: HashMap<(u16, u16, u16, u32), f32>,
     noto: bool,
     layouts: HashMap<(u32, Fit, bool), HashMap<String, Arc<ShapedText>>>,
     cached_layouts: usize,
@@ -231,6 +245,10 @@ impl TextEngine {
             original_families: Vec::new(),
             original_source: None,
             original_slot: None,
+            original_chars: HashMap::new(),
+            smooth: false,
+            stand_ins: HashMap::new(),
+            advances: HashMap::new(),
             noto: false,
             layouts: HashMap::new(),
             cached_layouts: 0,
@@ -346,6 +364,16 @@ impl TextEngine {
     /// Put GAME.FNT ahead of the bundled fonts.
     pub fn set_original_font(&mut self, font: fnt_font::FntFont) {
         let first_slot = self.slots.len() as u16;
+        self.original_chars.clear();
+        self.stand_ins.clear();
+        for (&code, &glyph) in &font.glyph_ids {
+            if let Some(c) = char::from_u32(u32::from(code))
+                && glyph != 0
+            {
+                let known = self.original_chars.entry(glyph).or_insert(c);
+                *known = (*known).min(c);
+            }
+        }
         self.original_families.clear();
         self.original_source = Some(Arc::new(font.source));
         self.ensure_original_width(Fit::NONE);
@@ -401,9 +429,19 @@ impl TextEngine {
         }
     }
 
+    /// Draw glyphs smooth at the window's pixels from now on (VERA-only, HD
+    /// art: docs/en/hd-art.md "Smooth text"), or in whole native pixels as
+    /// GAME.FNT's were. Layout is the same either way: smooth, each GAME.FNT
+    /// letter draws as the bundled fonts' (Noto Sans, fitted to its size in
+    /// [`fonts`]) centred in its own advance and narrowed to it where wider.
+    pub(crate) fn set_smooth(&mut self, on: bool) {
+        self.smooth = on;
+    }
+
     fn clear_layouts(&mut self) {
         self.layouts.clear();
         self.cached_layouts = 0;
+        self.stand_ins.clear();
     }
 
     pub fn set_noto(&mut self, enabled: bool) {
@@ -492,7 +530,7 @@ impl TextEngine {
                 lines.push(self.shape_tabbed(paragraph, start, fit, bold));
             } else {
                 let paragraph = paragraph.replace('\t', " ");
-                self.shape_paragraph(&paragraph, start, max_width, fit, bold, &mut lines);
+                self.shape_paragraph(&paragraph, start, max_width, fit, true, bold, &mut lines);
             }
         }
         ShapedText { lines }
@@ -521,7 +559,7 @@ impl TextEngine {
                 continue;
             }
             let mut segment_lines = Vec::new();
-            self.shape_paragraph(segment, offset, 0, fit, bold, &mut segment_lines);
+            self.shape_paragraph(segment, offset, 0, fit, true, bold, &mut segment_lines);
             for segment_line in segment_lines {
                 line.rtl |= segment_line.rtl;
                 line.glyphs
@@ -538,18 +576,22 @@ impl TextEngine {
     }
 
     /// Shape one paragraph (no hard breaks) into lines appended to `lines`.
-    /// `base` is the paragraph's byte offset in the caller's text.
+    /// `base` is the paragraph's byte offset in the caller's text; without
+    /// `with_original`, GAME.FNT is left out of the fonts. `bold` picks Noto
+    /// Sans's 700 weight while Noto is on ([`Self::set_noto`]).
     fn shape_paragraph(
         &mut self,
         paragraph: &str,
         base: usize,
         max_width: u32,
         fit: Fit,
+        with_original: bool,
         bold: bool,
         lines: &mut Vec<ShapedLine>,
     ) {
         let mut stack: Vec<FontFamilyName<'_>> = Vec::with_capacity(self.bundled_stack.len() + 1);
         let original = original_family(&self.original_families, fit)
+            .filter(|_| with_original)
             .map(|family| FontFamilyName::Named(Cow::Borrowed(family)));
         if !self.noto {
             stack.extend(original.clone());
@@ -700,6 +742,18 @@ impl TextEngine {
         for glyph in &line.glyphs {
             let Some(color) = tint(glyph) else { continue };
             let slot = &self.slots[usize::from(glyph.font)];
+            if self.smooth {
+                let baseline = BASELINE + slot.baseline_shift + glyph.y;
+                let pen = [origin[0] + glyph.x * scale, origin[1] + baseline * scale];
+                out.extend(self.place_smooth(
+                    (glyph.font, glyph.coords, glyph.id, glyph.size),
+                    pen,
+                    scale,
+                    depth,
+                    color,
+                ));
+                continue;
+            }
             // A glyph draws on the line's native pixel grid: its pen's whole
             // native pixel places it, and the rest of the pen position goes
             // into which pixels it lights.
@@ -745,21 +799,137 @@ impl TextEngine {
             font,
             coords,
             glyph: id,
-            smooth: self.noto && !self.slots[usize::from(font)].original,
+            antialiased: self.noto && !self.slots[usize::from(font)].original,
             size: (pixel_size * SIZE_STEPS).round() as u32,
             subpixel,
             native: (native_size * SIZE_STEPS).round() as u32,
             phase,
+            smooth: 0,
         };
+        self.instance(key, [whole_x, pen[1].round()], depth, tint)
+    }
+
+    /// One glyph (font slot, coordinates, id, native size) drawn smooth
+    /// `scale` device pixels a native pixel with its pen at `pen` (device
+    /// pixels, on the baseline). A GAME.FNT glyph draws as its stand-in
+    /// ([`Self::stand_in`]), centred in its advance and narrowed to it.
+    fn place_smooth(
+        &mut self,
+        (font, coords, id, size): (u16, u16, u16, f32),
+        mut pen: [f32; 2],
+        scale: f32,
+        depth: f32,
+        tint: [f32; 3],
+    ) -> Option<SpriteInstance> {
+        let (mut drawn, mut squeeze) = ((font, coords, id, size), 1.0f32);
+        if self.slots[usize::from(font)].original
+            && let Some(stand) = self.stand_in(id)
+        {
+            // GAME.FNT's slots shift no baseline (`set_original_font`), so
+            // only the stand-in's own shift moves it.
+            let room = match self.advance(font, coords, id, size) {
+                room if room > 0.0 => room,
+                _ => stand.advance,
+            };
+            if stand.advance > room {
+                squeeze = room / stand.advance;
+            }
+            pen[0] += ((room - stand.advance * squeeze) / 2.0 + stand.x * squeeze) * scale;
+            pen[1] += (self.slots[usize::from(stand.font)].baseline_shift + stand.y) * scale;
+            drawn = (stand.font, stand.coords, stand.id, stand.size);
+        }
+        let (whole_x, subpixel) = split_subpixel(pen[0]);
+        let key = GlyphKey {
+            font: drawn.0,
+            coords: drawn.1,
+            glyph: drawn.2,
+            antialiased: false,
+            size: (drawn.3 * scale * SIZE_STEPS).round() as u32,
+            subpixel,
+            native: 0,
+            phase: 0,
+            smooth: ((squeeze * f32::from(SQUEEZE_STEPS)).round() as u16).max(1),
+        };
+        self.instance(key, [whole_x, pen[1].round()], depth, tint)
+    }
+
+    /// GAME.FNT glyph `id`'s smooth stand-in: its character as the bundled
+    /// fonts shape it alone, at the size and weight its script takes there.
+    fn stand_in(&mut self, id: u16) -> Option<StandIn> {
+        if let Some(&known) = self.stand_ins.get(&id) {
+            return known;
+        }
+        let mut found = None;
+        if let Some(&c) = self.original_chars.get(&id) {
+            // The bundled font that has it may not have come yet (a
+            // browser's or an installer's build): ask for it, and look again
+            // once it has.
+            if let Some(place) = web_fonts::owner(c)
+                && self.unfetched.iter().any(|&(waiting, _)| waiting == place)
+            {
+                web_fonts::fetch(place, self.font_folder.as_deref());
+                self.add_fetched_fonts();
+                if self.unfetched.iter().any(|&(waiting, _)| waiting == place) {
+                    return None;
+                }
+            }
+            let mut lines = Vec::new();
+            let mut utf8 = [0; 4];
+            self.shape_paragraph(c.encode_utf8(&mut utf8), 0, 0, Fit::NONE, false, false, &mut lines);
+            if let Some(line) = lines.first()
+                && let [glyph] = line.glyphs.as_slice()
+                && glyph.id != 0
+                && !self.slots[usize::from(glyph.font)].original
+            {
+                found = Some(StandIn {
+                    font: glyph.font,
+                    coords: glyph.coords,
+                    id: glyph.id,
+                    size: glyph.size,
+                    x: glyph.x,
+                    y: glyph.y,
+                    advance: line.width,
+                });
+            }
+        }
+        self.stand_ins.insert(id, found);
+        found
+    }
+
+    /// Glyph `id`'s advance at `size` pixels in font slot `font`.
+    fn advance(&mut self, font: u16, coords: u16, id: u16, size: f32) -> f32 {
+        let (slots, coord_table) = (&self.slots, &self.coords);
+        *self
+            .advances
+            .entry((font, coords, id, size.to_bits()))
+            .or_insert_with(|| {
+                let slot = &slots[usize::from(font)];
+                swash::FontRef::from_index(slot.data.as_ref(), slot.index as usize).map_or(
+                    0.0,
+                    |face| {
+                        face.glyph_metrics(&coord_table[usize::from(coords)])
+                            .scale(size)
+                            .advance_width(id)
+                    },
+                )
+            })
+    }
+
+    /// The instance drawing `key` from the atlas, its bitmap's offset from
+    /// `pen` (device pixels).
+    fn instance(
+        &mut self,
+        key: GlyphKey,
+        pen: [f32; 2],
+        depth: f32,
+        tint: [f32; 3],
+    ) -> Option<SpriteInstance> {
         let placed = match self.atlas.get(&key) {
             Some(placed) => placed,
             None => self.rasterize(key)?,
         }?;
         Some(SpriteInstance {
-            position: [
-                whole_x + placed.offset[0],
-                pen[1].round() + placed.offset[1],
-            ],
+            position: [pen[0] + placed.offset[0], pen[1] + placed.offset[1]],
             size: placed.size,
             uv_origin: placed.uv_origin,
             uv_size: placed.uv_size,
@@ -784,6 +954,9 @@ impl TextEngine {
     /// `key`'s native pixels scaled to its size ([`pixels`]) and where they
     /// hang from the pen, or `None` for a glyph with no pixels.
     fn render_glyph(&mut self, key: GlyphKey) -> Option<RasterGlyph> {
+        if key.smooth != 0 {
+            return self.render_smooth(key);
+        }
         let slot = &self.slots[usize::from(key.font)];
         let narrow;
         let (font, glyph) = if let Some((source, width)) = &slot.narrow {
@@ -796,7 +969,7 @@ impl TextEngine {
             )
         };
         let subpixel = f32::from(key.subpixel) / f32::from(SUBPIXEL_STEPS);
-        if key.smooth {
+        if key.antialiased {
             use swash::scale::{Render, Source};
             let mut scaler = self
                 .scale_cx
@@ -824,6 +997,36 @@ impl TextEngine {
         pixels::scaled(&lit, key.size as f32 / key.native as f32, subpixel)
     }
 
+    /// `key`'s outline as coverage at its size, its width squeezed as the key
+    /// says, `None` for a glyph with no pixels.
+    fn render_smooth(&mut self, key: GlyphKey) -> Option<RasterGlyph> {
+        use swash::scale::{Render, Source};
+        use swash::zeno::{Format, Transform, Vector};
+        let slot = &self.slots[usize::from(key.font)];
+        let font = swash::FontRef::from_index(slot.data.as_ref(), slot.index as usize)?;
+        let mut scaler = self
+            .scale_cx
+            .builder(font)
+            .size(key.size as f32 / SIZE_STEPS)
+            .normalized_coords(self.coords[usize::from(key.coords)].iter())
+            .build();
+        let squeeze = f32::from(key.smooth) / f32::from(SQUEEZE_STEPS);
+        let image = Render::new(&[Source::Outline])
+            .format(Format::Alpha)
+            .transform((key.smooth != SQUEEZE_STEPS).then(|| Transform::scale(squeeze, 1.0)))
+            .offset(Vector::new(
+                f32::from(key.subpixel) / f32::from(SUBPIXEL_STEPS),
+                0.0,
+            ))
+            .render(&mut scaler, key.glyph)?;
+        let placement = image.placement;
+        (placement.width > 0 && placement.height > 0).then(|| RasterGlyph {
+            size: [placement.width, placement.height],
+            offset: [placement.left, -placement.top],
+            alpha: image.data,
+        })
+    }
+
     /// GAME.FNT's outline font's slot.
     #[cfg(test)]
     pub fn original_slot(&self) -> Option<u16> {
@@ -847,6 +1050,10 @@ impl TextEngine {
         } else {
             fonts::LATIN_SIZE
         };
+        if self.smooth {
+            let pen = [pen[0], pen[1] + BASELINE * scale];
+            return self.place_smooth((slot, 0, id, size), pen, scale, depth, tint);
+        }
         self.place_glyph(
             slot,
             0,
@@ -858,6 +1065,20 @@ impl TextEngine {
             tint,
         )
     }
+}
+
+/// A GAME.FNT glyph's smooth stand-in ([`TextEngine::stand_in`]): its
+/// character's glyph in a bundled font, at its size in native pixels, its pen
+/// offset (`x`, and `y` from the baseline) and its advance.
+#[derive(Clone, Copy, Debug)]
+struct StandIn {
+    font: u16,
+    coords: u16,
+    id: u16,
+    size: f32,
+    x: f32,
+    y: f32,
+    advance: f32,
 }
 
 /// A rasterised glyph: `size[0] * size[1]` coverage bytes whose top-left
@@ -990,6 +1211,61 @@ mod tests {
         assert!(glyphs.iter().all(|g| g.font == original && g.id != 0));
         let alpha = draw(&mut engine, text, 1.0, 200, 24);
         assert!(alpha.contains(&255) && alpha.iter().all(|&a| a == 0 || a == 255));
+    }
+
+    /// Smooth (HD art), text keeps GAME.FNT's layout, and each of its letters
+    /// draws as its bundled stand-in, smooth at the draw scale, with ink
+    /// around its own advance and the line's ink where GAME.FNT's is; in whole
+    /// pixels, the same letters draw hard.
+    #[test]
+    #[ignore = "slow; CI runs it"]
+    fn smooth_text_draws_stand_ins_in_game_fnt_places() {
+        let mut engine = TextEngine::without_fnt(None);
+        let text = "Build Queue 1.001";
+        let laid_out = |engine: &mut TextEngine| {
+            let shaped = engine.shape(text, 0, Fit::NONE);
+            let glyphs = &shaped.lines[0].glyphs;
+            glyphs.iter().map(|g| (g.font, g.id, g.x)).collect::<Vec<_>>()
+        };
+        let layout = laid_out(&mut engine);
+        let hard = draw(&mut engine, text, 2.0, 260, 40);
+        assert!(hard.iter().all(|&a| a == 0 || a == 255));
+
+        engine.set_smooth(true);
+        assert_eq!(laid_out(&mut engine), layout);
+        let smooth = draw(&mut engine, text, 2.0, 260, 40);
+        assert!(smooth.iter().any(|&a| a > 0 && a < 255));
+        let shaped = engine.shape(text, 0, Fit::NONE);
+        let line = &shaped.lines[0];
+        for (index, glyph) in line.glyphs.iter().enumerate() {
+            let c = text[glyph.cluster as usize..].chars().next().unwrap();
+            if c == ' ' {
+                continue;
+            }
+            let stand = engine.stand_in(glyph.id).expect("a bundled font has it");
+            assert!(!engine.slots[usize::from(stand.font)].original);
+            // Its ink lies within its advance, from this pen to the next
+            // (1 native pixel of slack each side for antialiasing).
+            let next = line.glyphs.get(index + 1).map_or(line.width, |g| g.x);
+            let columns = (2.0 + (glyph.x - 1.0) * 2.0) as usize..(2.0 + (next + 1.0) * 2.0) as usize;
+            let ink = |canvas: &[u8]| -> u32 {
+                canvas
+                    .chunks_exact(260)
+                    .flat_map(|row| row[columns.clone()].iter())
+                    .map(|&a| u32::from(a))
+                    .sum()
+            };
+            assert!(ink(&smooth) > 0, "{c:?} draws");
+        }
+        let total = |canvas: &[u8]| canvas.iter().map(|&a| u32::from(a)).sum::<u32>();
+        let left = |canvas: &[u8]| (0..260).find(|&x| canvas.chunks_exact(260).any(|row| row[x] > 0));
+        let right = |canvas: &[u8]| (0..260).rev().find(|&x| canvas.chunks_exact(260).any(|row| row[x] > 0));
+        // The same line: its ink starts and ends within a native pixel or
+        // two of GAME.FNT's, with comparable weight.
+        assert!(left(&smooth).unwrap().abs_diff(left(&hard).unwrap()) <= 4);
+        assert!(right(&smooth).unwrap().abs_diff(right(&hard).unwrap()) <= 4);
+        let ratio = total(&smooth) as f32 / total(&hard) as f32;
+        assert!((0.6..1.4).contains(&ratio), "ink ratio {ratio}");
     }
 
     #[test]

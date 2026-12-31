@@ -27,8 +27,9 @@ use crate::rules::object_type::ObjectType;
 use crate::rules::voxel_asset_catalog::{LoadedVoxelModel, VoxelPart};
 use crate::rules::voxel_frame_catalog::NO_SPAWN_ALT_SUFFIX;
 
-/// The frame's hook for the pictures (`SpriteAtlas::bind_hd_voxels`), before
-/// the world's instances are built. `camera_zoom` is the world camera's.
+/// The frame's hook for the pictures (`SpriteAtlas::bind_hd_voxels`), and for
+/// those of whole SHP files (`SpriteAtlas::bind_hd_shps`), before the world's
+/// instances are built. `camera_zoom` is the world camera's.
 pub(crate) fn load_hd_voxels(
     renderer: &RendererState,
     sprite_atlas: &mut Option<crate::render::sprite_atlas::SpriteAtlas>,
@@ -42,16 +43,29 @@ pub(crate) fn load_hd_voxels(
     };
     let gpu = &renderer.gpu;
     let assets = process_assets.manager();
+    let on = crate::render::hd_art::twins_on(gpu.device(), camera_zoom, hd_art_on);
+    let ramps =
+        || rules.map(|rules| crate::render::picture_atlas::ramp_strip(&rules.house_color_ramps));
     atlas.bind_hd_voxels(
         gpu.device(),
         gpu.queue(),
         &renderer.batch_renderer,
-        crate::render::hd_art::twins_on(gpu.device(), camera_zoom, hd_art_on),
+        on,
         |image| {
             let (vxl, hva) = crate::rules::art_data::voxel_asset_names(image);
             Some((assets?.get_shared(&vxl)?, assets?.get_shared(&hva)))
         },
-        || rules.map(|rules| crate::render::picture_atlas::ramp_strip(&rules.house_color_ramps)),
+        ramps,
+    );
+    // HD art's pictures of whole SHP files (`render::hd_shp`) stream onto
+    // the same atlas's pages.
+    atlas.bind_hd_shps(
+        gpu.device(),
+        gpu.queue(),
+        &renderer.batch_renderer,
+        camera_zoom,
+        on,
+        ramps,
     );
     *sprite_atlas = Some(atlas);
 }

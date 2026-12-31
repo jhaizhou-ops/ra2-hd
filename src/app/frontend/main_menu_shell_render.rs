@@ -32,7 +32,7 @@ use crate::render::batch::SpriteInstance;
 use crate::render::bink_movie::BinkMovieSurface;
 use crate::render::gpu::GpuContext;
 use crate::render::main_menu_shell_chrome::MainMenuShellChromeAtlas;
-use crate::render::movie_backdrop::{MovieBackdrop, WidePage, beside_panel};
+use crate::render::movie_backdrop::{MovieBackdrop, WidePage, picture_area};
 use crate::render::shell_paint::{
     self, CURSOR_DEPTH, MOVIE_DEPTH, PaintLabel, SHELL_TEXT_RGB_ENABLED,
 };
@@ -225,22 +225,13 @@ pub fn shell_reveal_path_a(window: Kind1RevealWindow) -> PathAReveal {
 /// and updates compare, on the status line's baseline rather than gamemd's
 /// version-line top, so the two bottom texts line up. The teardown slide
 /// leaves it blank.
-fn version_labels<'a>(
-    build_stamp: &'a str,
-    mods: &Mods,
-    layout: &MainMenuShellLayout,
-) -> Vec<PaintLabel<'a>> {
+fn version_labels(mods: &Mods, layout: &MainMenuShellLayout) -> Vec<PaintLabel<'static>> {
     let version_rect = RectPx {
         y: layout.tooltip_line.y,
         ..layout.version_line
     };
-    let mut out = vec![PaintLabel {
-        text: build_stamp.into(),
-        rect: version_rect,
-        align: ShellAlign::H_CENTER,
-        rgb: SHELL_TEXT_RGB_ENABLED,
-        path_a_reveal: None,
-    }];
+    // This build shows no version line of its own.
+    let mut out = Vec::new();
     // VERA: the mod in use (`app::mods`), on the same line, between the
     // status help and the right panel. Retail 640x480 has no room there.
     if let Some(active) = mods.active() {
@@ -429,13 +420,15 @@ pub(super) fn wide_backdrop_draws<'a>(
     }
     let depth = shell_paint::WIDE_BACKDROP_DEPTH;
     let blurred = || {
-        let beside_panel = RectPx {
+        // Across the window at the movie's height: the panel covers its
+        // part, and the screen may keep it clear of the right edge.
+        let across = RectPx {
             x: 0,
-            w: layout.right_panel.top.x,
+            w: layout.screen.w,
             ..layout.movie
         };
         let backdrop = movie?.backdrop()?;
-        Some((backdrop, vec![backdrop.instance(beside_panel, depth)]))
+        Some((backdrop, vec![backdrop.instance(across, depth)]))
     };
     let shown = wide_picture(renderer, shell_art, page)
         .map(|picture| {
@@ -450,9 +443,31 @@ pub(super) fn wide_backdrop_draws<'a>(
     Some(draw.into_iter().collect())
 }
 
+/// VERA: the player's title picture for the edition ([`WidePage::title`]) over a wide movie
+/// page's whole window, which then shows no movie, lower strip or version
+/// line. None on a page that is not wide, or without that picture.
+pub(super) fn wide_title_draws<'a>(
+    renderer: &RendererState,
+    shell_art: &'a ShellArt,
+    layout: &MenuPageLayout,
+) -> Option<Vec<TexturedDraw<'a>>> {
+    if !layout.is_wide() {
+        return None;
+    }
+    let pictures = &shell_art.skirmish_chrome()?.wide_pictures;
+    let ra2_mode = crate::util::ra2_launch::enabled();
+    let picture = WidePage::title(ra2_mode)
+        .iter()
+        .find_map(|&page| pictures.own(&renderer.gpu, &renderer.batch_renderer, page))?;
+    Some(vec![TexturedDraw {
+        texture: picture.batch_texture(),
+        instances: vec![picture.instance(layout.screen, shell_paint::WIDE_BACKDROP_DEPTH)],
+    }])
+}
+
 /// VERA: what a wide page without the movie draws in place of the parent
-/// background, as wide Options does: the player's picture beside the panel
-/// ([`beside_panel`]), or a blurred background over the window: Campaign's
+/// background, as wide Options does: the player's picture behind the panel
+/// ([`picture_area`]), or a blurred background over the window: Campaign's
 /// and the online pages' own, or the shell's. None on a page that is not
 /// wide.
 pub fn wide_still_draws<'a>(
@@ -470,7 +485,7 @@ pub fn wide_still_draws<'a>(
         let background = own_wide_background.or(atlas.wide_shell_background.as_ref())?;
         Some((background, layout.screen))
     };
-    let area = beside_panel(layout.right_panel.top.x, layout.scale);
+    let area = picture_area(layout.scale);
     let draw = wide_picture(renderer, shell_art, page)
         .map(|picture| (picture, area))
         .or_else(blurred)
@@ -514,7 +529,7 @@ pub(super) fn wide_score_draws<'a>(
     let pictures = &shell_art.skirmish_chrome()?.wide_pictures;
     let (gpu, batch) = (&renderer.gpu, &renderer.batch_renderer);
     let picture = pages.iter().find_map(|&page| pictures.own(gpu, batch, page))?;
-    let area = beside_panel(layout.right_panel.top.x, layout.scale);
+    let area = picture_area(layout.scale);
     Some(vec![TexturedDraw {
         texture: picture.batch_texture(),
         instances: vec![picture.instance(area, shell_paint::WIDE_BACKDROP_DEPTH)],
@@ -745,7 +760,6 @@ pub fn render_main_menu_shell(
     quit_cascade_active: bool,
     update_check_holds: bool,
     external_wait: Option<ExternalMenuWait>,
-    build_stamp: &str,
     exit_wave: Option<&ShellFrameWave>,
     dialogs: &mut DialogController,
     input: &mut MatchInputState,
@@ -789,7 +803,6 @@ pub fn render_main_menu_shell(
             quit_cascade_active,
             update_check_holds,
             external_wait,
-            build_stamp,
             dialogs,
             input,
             match_presentation,
@@ -824,7 +837,6 @@ fn render_main_menu(
     quit_cascade_active: bool,
     update_check_holds: bool,
     external_wait: Option<ExternalMenuWait>,
-    build_stamp: &str,
     dialogs: &mut DialogController,
     input: &mut MatchInputState,
     match_presentation: &MatchPresentationState,
@@ -873,14 +885,15 @@ fn render_main_menu(
     // parent background shows and the movie clock starts after the slide.
     let sliding = !matches!(slide, MainMenuSlide::Steady);
     let leaving = matches!(slide, MainMenuSlide::Exit(_));
-    let movie_shown = !sliding && !backdrop;
+    let wide_main_menu = settings.wide_main_menu();
+    let layout = shell_layout::main_menu_layout(&renderer.gpu, wide_main_menu);
+    let page = layout.page();
+    let title_screen = wide_title_draws(renderer, shell_art, &page);
+    let movie_shown = !sliding && !backdrop && title_screen.is_none();
     if !step_ra2ts_movie(platform, &renderer.gpu, main_menu, movie_shown) {
         return Ok(false);
     }
 
-    let wide_main_menu = settings.wide_main_menu();
-    let layout = shell_layout::main_menu_layout(&renderer.gpu, wide_main_menu);
-    let page = layout.page();
     sync_wide_backdrop(renderer, shell_art, main_menu, &page, WidePage::MainMenu);
     // The teardown slide starts with a full dialog repaint (`0x00622C4F`)
     // that covers the children, and the engine pumps no messages until it
@@ -891,7 +904,7 @@ fn render_main_menu(
     } else {
         paint_shell_monitor(shell_art, chrome, sliding)
     };
-    let status = if leaving || cover == MainMenuCover::Backdrop {
+    let status = if leaving || cover == MainMenuCover::Backdrop || title_screen.is_some() {
         None
     } else {
         let key = match cover {
@@ -929,19 +942,22 @@ fn render_main_menu(
         MAIN_MENU_PAGE.dialog,
         &tree,
     );
-    frame.backdrop = true;
-    frame.wide = wide_backdrop_draws(
-        renderer,
-        shell_art,
-        main_menu.movie(),
-        &page,
-        WidePage::MainMenu,
-    );
+    let titled = title_screen.is_some();
+    frame.backdrop = !titled;
+    frame.wide = title_screen.or_else(|| {
+        wide_backdrop_draws(
+            renderer,
+            shell_art,
+            main_menu.movie(),
+            &page,
+            WidePage::MainMenu,
+        )
+    });
     frame
         .under
         .extend(movie_draw(main_menu.movie(), page.movie).filter(|_| movie_shown));
-    if !backdrop && !leaving {
-        frame.labels = version_labels(build_stamp, mods, &layout);
+    if !backdrop && !leaving && !titled {
+        frame.labels = version_labels(mods, &layout);
     }
     frame.cursor = !boxed;
     encode_family_page(

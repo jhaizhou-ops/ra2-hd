@@ -771,7 +771,7 @@ impl App {
             .to_owned();
         let game_files = game_config.map(|config| config.paths.ra2_dir.clone());
         let (title, text) =
-            if crate::ui::asset_import::AVAILABLE && startup.asset_import().is_open() {
+            if crate::ui::asset_import::available() && startup.asset_import().is_open() {
                 let game_files_text =
                     super::shell_main_menu::game_installation_label(game_files.as_deref());
                 (
@@ -808,7 +808,6 @@ impl App {
             input,
             strings,
             startup,
-            crate::app::BUILD_STAMP,
             encoder,
             view,
             &title,
@@ -892,7 +891,7 @@ impl App {
         use crate::app::frontend::status_screen::Action;
         use crate::ui::pause_menu::{InGameMenuState, ModalOutcome};
         match action {
-            Action::Quit => event_loop.exit(),
+            Action::Quit => crate::app::headless::quit(event_loop),
             Action::BackToMenu => Self::leave_mission_result_screen(state),
             Action::WatchReplay => Self::replays(state, ReplaysStep::Watch(ShellSlideKind::Score)),
             Action::Resume => ShellExitThen::InGameMenu(InGameMenuState::Closed).run(state),
@@ -919,6 +918,12 @@ impl App {
                     ModalOutcome::LeaveMatch { destruct: false },
                 )
             }
+            // As the Mods page's restart: this copy leaves, and its last act
+            // starts the next one (`app::restart`), which finds the new files.
+            Action::RestartAfterImport => {
+                state.exit.ask_restart(crate::app::restart::Restart::Import);
+                crate::app::headless::quit(event_loop);
+            }
             other => {
                 if startup_card_action(
                     &state.platform.window,
@@ -926,7 +931,7 @@ impl App {
                     &mut state.exit,
                     other,
                 ) {
-                    event_loop.exit();
+                    crate::app::headless::quit(event_loop);
                 }
             }
         }
@@ -1020,7 +1025,7 @@ impl App {
         language
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub(crate) fn back_from_launcher_options(state: &mut AppState) {
         use crate::ui::main_menu_dialogs::options::Category;
         let Some(mut dialog) = state.frontend.main_menu.take_options_dialog() else {

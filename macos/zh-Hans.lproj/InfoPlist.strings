@@ -1,0 +1,11 @@
+/* Info.plist text for players whose first language is Simplified Chinese
+   (Info.plist.in has the English). Finder, the Dock, the menu bar and the
+   About window show the app as 红色警戒2. */
+"CFBundleDisplayName" = "红色警戒2";
+"CFBundleName" = "红色警戒2";
+"NSDesktopFolderUsageDescription" = "游戏需要从这里读取你选择的游戏文件。";
+"NSDocumentsFolderUsageDescription" = "游戏需要从这里读取你选择的游戏文件。";
+"NSDownloadsFolderUsageDescription" = "游戏需要从这里读取你选择的游戏文件。";
+"NSHumanReadableCopyright" = "版权所有 © 2026 Halvor Nikolai Rusten 及贡献者。依据 GNU GPL 第 3 版发布的自由软件。与 Electronic Arts 无关，也未获其认可。";
+"NSNetworkVolumesUsageDescription" = "游戏需要从这里读取你选择的游戏文件。";
+"NSRemovableVolumesUsageDescription" = "游戏需要从这里读取你选择的游戏文件。";

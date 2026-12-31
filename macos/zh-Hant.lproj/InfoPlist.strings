@@ -1,0 +1,10 @@
+/* Info.plist text for players whose first language is Traditional Chinese
+   (Info.plist.in has the English). */
+"CFBundleDisplayName" = "紅色警戒2";
+"CFBundleName" = "紅色警戒2";
+"NSDesktopFolderUsageDescription" = "遊戲需要從這裡讀取你選擇的遊戲檔案。";
+"NSDocumentsFolderUsageDescription" = "遊戲需要從這裡讀取你選擇的遊戲檔案。";
+"NSDownloadsFolderUsageDescription" = "遊戲需要從這裡讀取你選擇的遊戲檔案。";
+"NSHumanReadableCopyright" = "版權所有 © 2026 Halvor Nikolai Rusten 及貢獻者。依據 GNU GPL 第 3 版發布的自由軟體。與 Electronic Arts 無關，也未獲其認可。";
+"NSNetworkVolumesUsageDescription" = "遊戲需要從這裡讀取你選擇的遊戲檔案。";
+"NSRemovableVolumesUsageDescription" = "遊戲需要從這裡讀取你選擇的遊戲檔案。";

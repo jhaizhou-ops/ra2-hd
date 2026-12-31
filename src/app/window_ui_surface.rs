@@ -8,6 +8,9 @@ use crate::render::shell_text::ScissorRect;
 /// The window passes' camera and this frame's draws there.
 pub struct WindowUi {
     camera_buffer: wgpu::Buffer,
+    /// The window size the camera was last uploaded for: it changes only
+    /// with the window, so a frame at the same size skips the upload.
+    uploaded_window: std::cell::Cell<Option<(u32, u32)>>,
     camera: wgpu::BindGroup,
     /// The Surrender box's text, laid out for the window.
     surrender_texts: SurrenderTexts,
@@ -32,6 +35,7 @@ impl WindowUi {
         let (camera_buffer, camera) = batch.create_ui_camera(device);
         Self {
             camera_buffer,
+            uploaded_window: std::cell::Cell::new(None),
             camera,
             surrender_texts: Vec::new(),
             drawn: Vec::new(),
@@ -70,19 +74,22 @@ impl WindowUi {
     ) -> WindowPass<'a> {
         let gpu = &renderer.gpu;
         let window = (gpu.config().width, gpu.config().height);
-        let camera = CameraUniform {
-            screen_size: [window.0 as f32, window.1 as f32],
-            camera_pos: [0.0; 2],
-            zoom: 1.0,
-            world_origin_y: 0.0,
-            world_height: 1.0,
-            _pad: 0.0,
-            native_z_origin_y: 0.0,
-            native_z_pan: 0.0,
-            subpixel_offset: [0.0; 2],
-        };
-        gpu.queue()
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
+        if self.uploaded_window.get() != Some(window) {
+            let camera = CameraUniform {
+                screen_size: [window.0 as f32, window.1 as f32],
+                camera_pos: [0.0; 2],
+                zoom: 1.0,
+                world_origin_y: 0.0,
+                world_height: 1.0,
+                _pad: 0.0,
+                native_z_origin_y: 0.0,
+                native_z_pan: 0.0,
+                subpixel_offset: [0.0; 2],
+            };
+            gpu.queue()
+                .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
+            self.uploaded_window.set(Some(window));
+        }
         let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Window UI"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -163,9 +170,10 @@ impl WindowPass<'_> {
         let Some(scissor) = self.cut(scissor).filter(|_| count > 0) else {
             return;
         };
-        self.draw_group(&texture.bind_group, buffer, count, scissor);
+        // The HD pack's twin of a menu page when HD art is on.
+        self.draw_group(texture.shown_binding(), buffer, count, scissor);
         self.drawn.push(WindowDraw {
-            texture: texture.bind_group.clone(),
+            texture: texture.shown_binding().clone(),
             buffer: buffer.clone(),
             count,
             scissor,
@@ -182,7 +190,7 @@ impl WindowPass<'_> {
         scissor: ScissorRect,
     ) {
         if let Some(scissor) = self.cut(scissor) {
-            self.draw_group(&texture.bind_group, buffer, count, scissor);
+            self.draw_group(texture.shown_binding(), buffer, count, scissor);
         }
     }
 

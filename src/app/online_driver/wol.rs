@@ -33,7 +33,7 @@ pub(crate) enum WolCall<'a> {
     #[cfg(not(target_os = "android"))]
     LobbyKey(Option<KeyCode>, Option<&'a str>),
     /// Android's BACK: whether a page took it.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     Back,
     /// The wait box's reveal timer and the login drop list's scroll repeats.
     Poll,
@@ -59,7 +59,7 @@ pub(crate) enum WolCall<'a> {
 #[derive(Default)]
 pub(crate) struct WolReply {
     pub(crate) deadline: Option<Instant>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub(crate) taken: bool,
 }
 
@@ -154,7 +154,7 @@ pub(crate) fn route(state: &mut AppState, call: WolCall<'_>) -> WolReply {
         } => shell_wol::wol_key(owners, rt, fx, blocked, code, pressed, text),
         #[cfg(not(target_os = "android"))]
         WolCall::LobbyKey(code, text) => shell_wol::lobby::key_press(owners, rt, fx, code, text),
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         WolCall::Back => reply.taken = shell_wol::back_pressed(owners, rt, fx),
         WolCall::Poll => reply.deadline = shell_wol::poll_ui(owners, rt, fx, takes_input),
         WolCall::Service(event) => {

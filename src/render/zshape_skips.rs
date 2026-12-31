@@ -32,10 +32,14 @@ pub const SKIP_TABLE_SLOTS: u32 = 32;
 pub struct ZShapeSkips {
     /// The palette indices of each body frame the left edge has cut, decoded
     /// once per atlas ([`Self::forget_frames`]); None for a frame the atlas
-    /// cannot give or whose size disagrees with its entry.
+    /// cannot give. Checked against the drawn entry's size at each use: an HD
+    /// picture's entry (`render::hd_shp`) has another rectangle than the 1x
+    /// frame its key keeps drawing at other zooms.
     decoded: HashMap<ShpSpriteKey, Option<Vec<u8>>>,
     /// This picture's slots so far, `SKIP_TABLE_ROWS` bytes each.
     rows: Vec<u8>,
+    last_uploaded: Vec<u8>,
+    uploaded_once: bool,
 }
 
 impl ZShapeSkips {
@@ -55,12 +59,13 @@ impl ZShapeSkips {
         if skip == 0 || skip >= width {
             return 0.0;
         }
-        let Self { decoded, rows } = self;
-        let Some(indices) = decoded.entry(key.clone()).or_insert_with(|| {
-            atlas
-                .frame_indices(key)
-                .filter(|indices| indices.len() == width * height)
-        }) else {
+        let Self { decoded, rows, .. } = self;
+        let Some(indices) = decoded
+            .entry(key.clone())
+            .or_insert_with(|| atlas.frame_indices(key))
+            .as_ref()
+            .filter(|indices| indices.len() == width * height)
+        else {
             return 0.0;
         };
         let per_slot = SKIP_TABLE_ROWS as usize;
@@ -81,7 +86,12 @@ impl ZShapeSkips {
     /// Write this picture's slots and start the next picture's. Called once
     /// the picture's bodies are built, before its command buffers go.
     pub fn upload(&mut self, batch: &BatchRenderer, queue: &wgpu::Queue) {
-        batch.write_zshape_skips(queue, &self.rows);
+        if !self.uploaded_once || self.last_uploaded != self.rows {
+            batch.write_zshape_skips(queue, &self.rows);
+            self.last_uploaded.clear();
+            self.last_uploaded.extend_from_slice(&self.rows);
+            self.uploaded_once = true;
+        }
         self.rows.clear();
     }
 

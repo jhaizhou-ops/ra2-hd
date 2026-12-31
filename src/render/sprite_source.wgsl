@@ -20,6 +20,8 @@
 // (`picture_house.wgsl`) at 5. An indexed SHP page's HD page
 // (`hd_art::ShpHd`) keeps the palette rows at 0 and its 1x indices at 3,
 // and binds its 2x twin at 4 (`shp_hd_color`) with a linear sampler at 1.
+// A menu page's twin (`chrome_atlas`) binds as an RGBA HD page with a 1x2
+// placeholder for its house layer (`source_chrome_hd`).
 // Every other page, the model page among them, binds 1x1 placeholders at 4
 // and 5.
 @group(1) @binding(4) var source_house: texture_2d<f32>;
@@ -35,6 +37,54 @@ fn source_hd() -> bool {
     return textureDimensions(source_ramps).x > 1u;
 }
 
+// Whether the RGBA HD page bound is a menu page's twin
+// (`BatchRenderer::create_chrome_hd_binding`): its house layer is the 1x2
+// placeholder.
+fn source_chrome_hd() -> bool {
+    let house = textureDimensions(source_house);
+    return source_hd() && house.x == 1u && house.y == 2u;
+}
+
+// A menu page twin's `premultiplied` sample, encoded, whose nearest level-0
+// texels' alphas run from `alphas.x` to `alphas.y`. Linear filtering spreads
+// a texel's edge over its neighbours. Beside a clear texel a pixel covered at
+// half or more of the largest alpha draws at it, else not at all, as
+// `hd_source_color` admits half-covered pixels: an opaque piece's 1-pixel
+// lines stay whole and solid. With no clear texel near, the filtered alpha
+// is drawn as it is: a client's translucent picture keeps its alpha, as
+// `rgba_source_color` keeps it on the 1x page, and opaque detail on it
+// leaves no gap.
+fn chrome_hd_color(premultiplied: vec4f, alphas: vec2f) -> vec4f {
+    if premultiplied.a <= 0.0 {
+        return vec4f(0.0);
+    }
+    var alpha = premultiplied.a;
+    if alphas.x <= 0.0 {
+        if alpha < 0.5 * alphas.y {
+            return vec4f(0.0);
+        }
+        alpha = alphas.y;
+    }
+    return vec4f(min(premultiplied.rgb / premultiplied.a, vec3f(1.0)), alpha);
+}
+
+// The smallest and largest alpha of the four level-0 texels a linear sample
+// of a menu page twin at `uv` reads. `textureLoad`, not `textureGather`:
+// GLSL ES 3.00 (WebGL2, the GL backend) has no gather.
+fn chrome_hd_alphas(uv: vec2f) -> vec2f {
+    let size = vec2i(textureDimensions(t_sprite, 0));
+    let first = vec2i(floor(uv * vec2f(size) - 0.5));
+    var low = 1.0;
+    var high = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let texel = clamp(first + vec2i(i % 2, i / 2), vec2i(0), size - 1);
+        let alpha = textureLoad(t_sprite, texel, 0).a;
+        low = min(low, alpha);
+        high = max(high, alpha);
+    }
+    return vec2f(low, high);
+}
+
 // Whether the page bound is an RGBA atlas's HD art twin with pictures that
 // bring their own outline (`hd_terrain::RgbaTwin::own_cover`): they cut
 // themselves out by their own coverage, with soft edges, and the 1x indices
@@ -44,12 +94,22 @@ fn source_cover() -> bool {
     return source_hd() && textureDimensions(source_house).x == 2u;
 }
 
+// Whether the shadows on such a page bring their own outline too (the pack's
+// `objects` folder has pictures of them): a house layer of 2x2 texels.
+// Elsewhere a shadow's stencil is the 1x index plane's (`shadow_covers`).
+fn source_own_shadows() -> bool {
+    return source_cover() && textureDimensions(source_house).y == 2u;
+}
+
 // A twin's texel under `uv` at the level of the camera's zoom, for blitters
-// that take no derivatives: two texels a world pixel. Shadows have the first
-// two levels only (`hd_terrain::RgbaTwin::put_chain`).
+// that take no derivatives: four or two texels a world pixel
+// (`hd_terrain::TWIN_SCALE`). Shadows have the levels down to one texel a
+// world pixel only (`hd_terrain::RgbaTwin::put_chain`).
 fn cover_texel(uv: vec2f, shadow: bool) -> vec4f {
-    let level = max(1.0 - log2(max(camera.zoom, 1e-6)), 0.0);
-    return textureSampleLevel(t_sprite, s_sprite, uv, select(level, min(level, 1.0), shadow));
+    let scale = f32(textureDimensions(t_sprite).x) / f32(textureDimensions(source_indices).x);
+    let native_level = log2(max(scale, 1.0));
+    let level = max(native_level - log2(max(camera.zoom, 1e-6)), 0.0);
+    return textureSampleLevel(t_sprite, s_sprite, uv, select(level, min(level, native_level), shadow));
 }
 
 // Whether the page bound is an indexed SHP page with VERA's HD art twin at
@@ -201,6 +261,76 @@ fn source_texel(uv: vec2f) -> vec2i {
     return vec2i(clamp(uv * dims, vec2f(0.0), dims - 1.0));
 }
 
+// VERA-only (docs/en/hd-art.md "Smooth shadows"): whether the point `f`
+// (0..1 each way) of a cell between four stencil texel centres lies inside
+// the outline marching squares draws through their `corners` (1 lit, 0 not:
+// top-left, top-right, bottom-left, bottom-right). Edges cross between the
+// centres at their midpoints and join straight, so a staircase of whole
+// pixels becomes its diagonal; two lit corners across a cell join.
+fn marching_cover(corners: vec4f, f: vec2f) -> bool {
+    let lit = corners.x + corners.y + corners.z + corners.w;
+    if lit < 0.5 { return false; }
+    if lit > 3.5 { return true; }
+    // Manhattan distance to each corner.
+    let far = vec4f(f.x + f.y, 1.0 - f.x + f.y, f.x + 1.0 - f.y, 2.0 - f.x - f.y);
+    if lit < 1.5 { return dot(corners, step(far, vec4f(0.5))) > 0.5; }
+    if lit > 2.5 { return dot(1.0 - corners, step(vec4f(0.5), far)) > 0.5; }
+    if corners.x == corners.w {
+        // Lit across the cell: outside only near either unlit corner.
+        return dot(1.0 - corners, 1.0 - step(vec4f(0.5), far)) < 0.5;
+    }
+    let along = mix(mix(corners.x, corners.y, f.x), mix(corners.z, corners.w, f.x), f.y);
+    return along >= 0.5;
+}
+
+// VERA-only (docs/en/hd-art.md "Smooth shadows"): whether a shadow's index
+// plane covers `uv`. `smoothed` (HD art zoomed in): inside the outline
+// marching squares draws between its texels' centres (`marching_cover`), at
+// the target's own pixels instead of along whole texels' edges; else where
+// the nearest texel is nonzero. Sprites sit apart on pages that are never
+// laid out again, so their neighbours read as holes (the pose pages, which
+// are, take the voxel branch of `voxel_byte`).
+fn shadow_covers(uv: vec2f, smoothed: bool) -> bool {
+    if !smoothed {
+        return textureLoad(source_indices, source_texel(uv), 0).r != 0u;
+    }
+    let dims = vec2f(textureDimensions(source_indices));
+    let at = uv * dims - 0.5;
+    let base = vec2i(floor(at));
+    let last = vec2i(dims) - 1;
+    var corners = vec4f(0.0);
+    for (var k = 0; k < 4; k++) {
+        let texel = clamp(base + vec2i(k & 1, k >> 1u), vec2i(0), last);
+        corners[k] = select(0.0, 1.0, textureLoad(source_indices, texel, 0).r != 0u);
+    }
+    return marching_cover(corners, at - floor(at));
+}
+
+// The index a blitter reads at `uv`: its level-0 index-plane texel's. On an
+// RGBA HD page (`source_hd`) the art's own alpha draws the outline, a little
+// past the 1x pixels: a texel over an empty 1x pixel takes the index of its
+// nearest covered neighbour, edges first, so the palette light reads a real
+// pixel's index.
+fn source_index(uv: vec2f) -> u32 {
+    let texel = source_texel(uv);
+    let index = textureLoad(source_indices, texel, 0).r;
+    if index != 0u || !source_hd() {
+        return index;
+    }
+    let last = vec2i(textureDimensions(source_indices)) - 1;
+    let steps = array<vec2i, 8>(
+        vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1),
+        vec2i(1, 1), vec2i(-1, 1), vec2i(1, -1), vec2i(-1, -1),
+    );
+    for (var k = 0; k < 8; k++) {
+        let near = textureLoad(source_indices, clamp(texel + steps[k], vec2i(0), last), 0).r;
+        if near != 0u {
+            return near;
+        }
+    }
+    return 0u;
+}
+
 // An indexed page's encoded colour for `index`: its palette row's entry, with
 // index 0 transparent because the SHP blitters skip it (`ShpFile::frame_to_rgba`).
 fn indexed_color(index: u32, source_palette: u32) -> vec4f {
@@ -209,10 +339,10 @@ fn indexed_color(index: u32, source_palette: u32) -> vec4f {
 }
 
 // The index the pixel under `uv` is lit by. A twin's own picture also covers
-// places the 1x one leaves clear: they are lit as any body pixel, where the
-// clear index 0 would leave them black.
+// places the 1x one leaves clear: past `source_index`'s reach they are lit as
+// any body pixel, where the clear index 0 would leave them black.
 fn lit_index(uv: vec2f) -> u32 {
-    let index = textureLoad(source_indices, source_texel(uv), 0).r;
+    let index = source_index(uv);
     return select(index, max(index, 1u), source_cover());
 }
 
@@ -646,6 +776,10 @@ fn loaded_source_color(texel: vec2i, twin_texel: vec2i, index: u32, source_palet
         }
         return indexed_color(index, source_palette);
     }
+    if source_chrome_hd() {
+        let texel = textureLoad(t_sprite, twin_texel, 0);
+        return chrome_hd_color(texel, vec2f(texel.a));
+    }
     if source_hd() {
         let house_texel = min(twin_texel, vec2i(textureDimensions(source_house)) - 1);
         return hd_source_color(
@@ -704,6 +838,13 @@ fn sampled_source_lit_rect(
             abs(raw_span - vec2f(inv_zoom)) <= tol,
         );
         return indexed_mip_lit(uv, source_rect, index, source_palette, span_xy, split_emissive);
+    }
+    if source_chrome_hd() {
+        let lod = twin_lod(textureDimensions(t_sprite), uv_dx, uv_dy);
+        return plain_filtered_source(chrome_hd_color(
+            textureSampleLevel(t_sprite, s_sprite, uv, lod),
+            chrome_hd_alphas(uv),
+        ));
     }
     if source_hd() {
         let lod = twin_lod(textureDimensions(t_sprite), uv_dx, uv_dy);

@@ -54,6 +54,10 @@ pub struct EntityAtlasGrowth {
     /// Growths published so far. Each one draws sprites the previous picture
     /// lacked, so the redraw gate keys on it.
     published: u64,
+    /// HarmonyOS: the running growth's picture batches, drawn on their own
+    /// thread ([`ShpAtlasUpload::draw_picture_batches_off_thread`]).
+    #[cfg(target_env = "ohos")]
+    sprite_pictures: Option<mpsc::Receiver<crate::render::sprite_atlas::OffThreadPictures>>,
 }
 
 /// One atlas's raster running on a worker, and the state it publishes with.
@@ -281,7 +285,11 @@ impl EntityAtlasGrowth {
     }
 
     /// Hand a prepared SHP raster to a worker as the sprite atlas's growth.
-    fn grow_sprites(&mut self, work: ShpRasterWork, upload: ShpAtlasUpload, began: Instant) {
+    fn grow_sprites(&mut self, work: ShpRasterWork, mut upload: ShpAtlasUpload, began: Instant) {
+        #[cfg(target_env = "ohos")]
+        {
+            self.sprite_pictures = upload.draw_picture_batches_off_thread();
+        }
         match work.spawn() {
             Ok(raster) => {
                 self.sprite = Some(Growth {
@@ -312,6 +320,25 @@ impl EntityAtlasGrowth {
         wait: bool,
     ) -> bool {
         let published = self.published;
+        // HarmonyOS: the growth's pictures, drawn on their own thread.
+        #[cfg(target_env = "ohos")]
+        if self.sprite.is_some()
+            && let Some(pictures) = &self.sprite_pictures
+        {
+            let drawn = if wait {
+                pictures.recv().ok()
+            } else {
+                match pictures.try_recv() {
+                    Ok(drawn) => Some(drawn),
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(mpsc::TryRecvError::Disconnected) => None,
+                }
+            };
+            self.sprite_pictures = None;
+            if let Some(growth) = &mut self.sprite {
+                growth.upload.set_drawn_picture_batches(drawn.unwrap_or_default());
+            }
+        }
         if let Some((growth, output)) = finished(&mut self.sprite, wait)
             && growth.publish("Sprite", output, |upload, output| {
                 upload.finish(device, queue(), batch, output, sprite_atlas)
@@ -326,6 +353,10 @@ impl EntityAtlasGrowth {
     /// prepared against is freed or replaced.
     pub fn cancel(&mut self) {
         self.sprite = None;
+        #[cfg(target_env = "ohos")]
+        {
+            self.sprite_pictures = None;
+        }
     }
 
     pub fn published(&self) -> u64 {

@@ -87,7 +87,7 @@ fn close_skirmish_setups(skirmish_shell: &mut SkirmishShellState) {
 /// Android: BACK on a setup prompt dismisses the box and stays on the page.
 /// The box's own button keeps its flow (the Saved notice leaves there); a
 /// confirmation answers No, so BACK never saves or deletes by itself.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub fn dismiss_skirmish_setups_prompt(
     window: &crate::app::state::PlatformWindow,
     skirmish_shell: &mut SkirmishShellState,

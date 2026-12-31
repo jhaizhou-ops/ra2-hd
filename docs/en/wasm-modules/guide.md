@@ -172,7 +172,7 @@ About=Credits for every infantry kill.
 The `Mods` folder is in the VERA20K folder: beside `vera20k.exe` on Windows,
 `~/Library/Application Support/VERA20k/` on macOS, `~/.local/share/VERA20k/` on Linux.
 Choose the mod in **Options → Mods**, or start the game with `vera20k --mod MyMod`. A
-mod that failed to start is skipped once on the next start.
+mod whose start died is tried again on the next start, with no notice.
 
 Online, every player needs the same mod; the lobby compares it.
 

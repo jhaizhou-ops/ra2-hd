@@ -48,6 +48,13 @@ use crate::app::strings::Strings;
 // ---------------------------------------------------------------------------
 
 /// Game-world sprite instances: terrain tiles, overlays, entities, bridges.
+pub(crate) struct StaticGroundData {
+    pub terrain: crate::render::terrain_instances::TerrainInstances,
+    pub bridge_body_shadow: Vec<SpriteInstance>,
+    pub smudge: Vec<SpriteInstance>,
+    pub smudge_cuts: Vec<u32>,
+}
+
 pub(super) struct WorldInstances {
     pub terrain: crate::render::terrain_instances::TerrainInstances,
     /// Every overlay body, high bridge or ordinary, in the cell body sweep's
@@ -146,7 +153,7 @@ pub(super) struct UiInstances {
 
 /// Sidebar chrome, cameos, text, minimap, and radar animation.
 #[derive(Default)]
-pub(super) struct SidebarInstances {
+pub(crate) struct SidebarInstances {
     /// The sidebar surface's layers, in layout space (`ui::sidebar::frame`).
     pub chrome: Vec<SpriteInstance>,
     /// The bottom command bar's surface layer, in layout space too.
@@ -260,70 +267,79 @@ pub(super) fn build_world_instances(
     sh: f32,
     bracket_palette: Option<[u16; 2]>,
     cursor: &crate::app::input::cursor::CursorTargets,
+    cached_ground: Option<StaticGroundData>,
 ) -> WorldInstances {
     let hover = cursor.hover;
     let smooth_lighting = renderer.smooth_lightmap.is_enabled();
     let terrain_started = Instant::now();
-    // The draw before hands its tile list back (`render_game`).
-    let terrain_buffer = match_state
-        .match_presentation
-        .huds_mut()
-        .take_terrain_scratch();
-    // Terrain tiles use the selected TMP owner exactly. A sparse/null cell in
-    // a positive suffix remains absent instead of borrowing pristine UVs.
-    let uv_fn_closure;
-    let z_data_fn_closure;
-    let (uv_fn, has_z_data_fn): (
-        Option<&dyn Fn(u16, u8, u8) -> Option<TilePlacement>>,
-        Option<&dyn Fn(u16, u8, u8) -> bool>,
-    ) = if let Some(atlas) = match_state.match_presentation.atlases().tile_atlas() {
-        uv_fn_closure = |tile_id: u16, sub_tile: u8, variant: u8| -> Option<TilePlacement> {
-            let uv =
-                lookup_exact_terrain_variant(tile_id, sub_tile, variant, |key| atlas.get_uv(key))?;
-            Some(TilePlacement {
-                uv_origin: uv.uv_origin,
-                uv_size: uv.uv_size,
-                pixel_size: uv.pixel_size,
-                draw_offset: uv.draw_offset,
-            })
-        };
-        z_data_fn_closure = |tile_id: u16, sub_tile: u8, variant: u8| -> bool {
-            lookup_exact_terrain_variant(tile_id, sub_tile, variant, |key| atlas.get_uv(key))
-                .is_some_and(|uv| uv.has_z_data)
-        };
-        (Some(&uv_fn_closure), Some(&z_data_fn_closure))
-    } else {
-        (None, None)
-    };
-    let terrain = if let Some(grid) = match_state.match_presentation.map_view().terrain_draw_grid() {
-        // Terrain draws regardless of shroud — the native tile walk has no
-        // explored gate (`CellOverlay_TileDraw @ 0x00480350`); the flat shroud
-        // curtain blacks out unexplored ground in the multiply pass.
-        crate::render::terrain_instances::build_visible_instances_with_smooth(
-            grid,
-            Some(match_state.match_presentation.effects().lighting().grid()),
-            match_state.input.camera_x(),
-            match_state.input.camera_y(),
-            sw,
-            sh,
-            uv_fn,
-            match_state
-                .sim_runtime
-                .presentation()
-                .and_then(|rt| rt.view().resolved_terrain()),
-            terrain_buffer,
-            smooth_lighting,
-            has_z_data_fn,
-            match_state.sim_runtime.presentation().and_then(|rt| {
-                rt.resources
-                    .rules
-                    .general
-                    .ice
-                    .strength_pattern(rt.view().simulation().session().ice_layout_seed())
-            }),
+    let (terrain, cached_tail) = if let Some(cached) = cached_ground {
+        (
+            cached.terrain,
+            Some((cached.bridge_body_shadow, cached.smudge, cached.smudge_cuts)),
         )
     } else {
-        Default::default()
+        // The draw before hands its tile list back (`render_game`).
+        let terrain_buffer = match_state
+            .match_presentation
+            .huds_mut()
+            .take_terrain_scratch();
+        // Terrain tiles use the selected TMP owner exactly. A sparse/null cell in
+        // a positive suffix remains absent instead of borrowing pristine UVs.
+        let uv_fn_closure;
+        let z_data_fn_closure;
+        let (uv_fn, has_z_data_fn): (
+            Option<&dyn Fn(u16, u8, u8) -> Option<TilePlacement>>,
+            Option<&dyn Fn(u16, u8, u8) -> bool>,
+        ) = if let Some(atlas) = match_state.match_presentation.atlases().tile_atlas() {
+            uv_fn_closure = |tile_id: u16, sub_tile: u8, variant: u8| -> Option<TilePlacement> {
+                let uv =
+                    lookup_exact_terrain_variant(tile_id, sub_tile, variant, |key| atlas.get_uv(key))?;
+                Some(TilePlacement {
+                    uv_origin: uv.uv_origin,
+                    uv_size: uv.uv_size,
+                    pixel_size: uv.pixel_size,
+                    draw_offset: uv.draw_offset,
+                })
+            };
+            z_data_fn_closure = |tile_id: u16, sub_tile: u8, variant: u8| -> bool {
+                lookup_exact_terrain_variant(tile_id, sub_tile, variant, |key| atlas.get_uv(key))
+                    .is_some_and(|uv| uv.has_z_data)
+            };
+            (Some(&uv_fn_closure), Some(&z_data_fn_closure))
+        } else {
+            (None, None)
+        };
+        let terrain = if let Some(grid) = match_state.match_presentation.map_view().terrain_draw_grid() {
+            // Terrain draws regardless of shroud — the native tile walk has no
+            // explored gate (`CellOverlay_TileDraw @ 0x00480350`); the flat shroud
+            // curtain blacks out unexplored ground in the multiply pass.
+            crate::render::terrain_instances::build_visible_instances_with_smooth(
+                grid,
+                Some(match_state.match_presentation.effects().lighting().grid()),
+                match_state.input.camera_x(),
+                match_state.input.camera_y(),
+                sw,
+                sh,
+                uv_fn,
+                match_state
+                    .sim_runtime
+                    .presentation()
+                    .and_then(|rt| rt.view().resolved_terrain()),
+                terrain_buffer,
+                smooth_lighting,
+                has_z_data_fn,
+                match_state.sim_runtime.presentation().and_then(|rt| {
+                    rt.resources
+                        .rules
+                        .general
+                        .ice
+                        .strength_pattern(rt.view().simulation().session().ice_layout_seed())
+                }),
+            )
+        } else {
+            Default::default()
+        };
+        (terrain, None)
     };
     let terrain_span = terrain_started.elapsed();
 
@@ -388,32 +404,45 @@ pub(super) fn build_world_instances(
     cell_bodies.clear();
     let mut cell_body_draws = Vec::new();
     instances::submit_cell_body_sweep(bodies, &mut cell_bodies, &mut cell_body_draws);
-    // The shadow sweep keeps the same cell order; accepted pixels write Z.
-    let mut bridge_body_shadow: Vec<SpriteInstance> = Vec::new();
-    instances::bridges::build_bridge_shadow_instances(
-        platform,
-        config,
-        renderer,
-        screen,
-        match_state.as_view(),
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
-        crate::app::shell_rules::active_overlays(shell_rules, match_state.sim_runtime.rules()),
-        settings,
-        &mut bridge_body_shadow,
-    );
+    let (bridge_body_shadow, smudge, smudge_cuts) = if let Some(tail) = cached_tail {
+        tail
+    } else {
+        // The shadow sweep keeps the same cell order; accepted pixels write Z.
+        let mut bridge_body_shadow: Vec<SpriteInstance> = Vec::new();
+        instances::bridges::build_bridge_shadow_instances(
+            platform,
+            config,
+            renderer,
+            screen,
+            match_state.as_view(),
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+            crate::app::shell_rules::active_overlays(shell_rules, match_state.sim_runtime.rules()),
+            settings,
+            &mut bridge_body_shadow,
+        );
 
-    // Smudges: static crater/scorch decals on top of terrain, under entities.
-    // Registered SmudgeType SHPs share the live OverlayAtlas and Cell light
-    // grid with the ordinary ground drawing consumers.
-    let smudges = build_smudge_instances(
-        match_state.as_view(),
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
-        sw,
-        sh,
-        smooth_lighting,
-    );
-    let smudge_cuts = smudges.cuts(&terrain.walk);
-    let smudge = smudges.instances;
+        // Smudges: static crater/scorch decals on top of terrain, under entities.
+        // Registered SmudgeType SHPs share the live OverlayAtlas and Cell light
+        // grid with the ordinary ground drawing consumers.
+        let smudges = build_smudge_instances(
+            match_state.as_view(),
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+            sw,
+            sh,
+            smooth_lighting,
+        );
+        let smudge_cuts = smudges.cuts(&terrain.walk);
+        let smudge = smudges.instances;
+        (bridge_body_shadow, smudge, smudge_cuts)
+    };
 
     #[cfg(feature = "perf")]
     let before_objects = planned_objects.iter().len();
@@ -2828,7 +2857,7 @@ pub(super) fn build_sidebar_instances(
 /// `sidec02.mix/radar.shp`: `[14, 155)`, `sidec02md.mix/radary.shp`: `[14, 155)`).
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 const TOUCH_HUD_HOUSING_CAVITY_LEFT_X: f32 = 14.0;
@@ -2840,13 +2869,13 @@ const TOUCH_HUD_HOUSING_CAVITY_LEFT_X: f32 = 14.0;
 /// inside the touch HUD's frameless rounded border.
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 const TOUCH_HUD_MOVIE_CROP_LEFT_PX: f32 = 2.0;
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 const TOUCH_HUD_MOVIE_CROP_RIGHT_PX: f32 = 1.0;
@@ -2864,7 +2893,7 @@ const TOUCH_HUD_MOVIE_CROP_RIGHT_PX: f32 = 1.0;
 ///   side for Allied, Soviet, or Yuri.
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2877,7 +2906,7 @@ struct TouchHudRadarAnimPlacement {
 
 #[cfg(any(
     test,
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 fn touch_hud_radar_anim_placement(
@@ -2944,10 +2973,12 @@ fn build_radar_anim_instance(
     let radar_size = [ra.width as f32, ra.height as f32];
 
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
-    let (position, size, uv_origin, uv_size) = if crate::app::mobile_hud::active() {
+    let (position, size, uv_origin, uv_size) = if crate::app::mobile_hud::active()
+        && !crate::app::mobile_hud::classic_sidebar()
+    {
         let minimap_visible = crate::app::presentation::sidebar_render::minimap_shown(
             match_state.match_presentation,
         );
@@ -2971,7 +3002,7 @@ fn build_radar_anim_instance(
         (radar_origin, radar_size, [0.0, 0.0], [1.0, 1.0])
     };
     #[cfg(not(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     )))]
     let (position, size, uv_origin, uv_size) = (radar_origin, radar_size, [0.0, 0.0], [1.0, 1.0]);

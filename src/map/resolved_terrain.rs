@@ -1593,6 +1593,13 @@ impl ResolvedTerrainGrid {
         self.width
     }
 
+    /// Monotonic revision of cell storage, bumped whenever any cell is mutated
+    /// or synced with changes. Presentation static-ground caches dirty-gate on it.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.cells.revision()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn projectile_water_set_base(&self) -> i32 {
         self.water_tiles.water_base

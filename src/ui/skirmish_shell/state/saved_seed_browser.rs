@@ -292,7 +292,7 @@ impl<I> SavedSeedBrowserState<I> {
 
     /// Android: the browser's own widget tree, whose focused `Edit` takes the
     /// platform's text (`app::input::ime`).
-    #[cfg(any(target_os = "android", target_os = "horizon"))]
+    #[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
     pub fn ime_ui(&self) -> &DialogController {
         &self.ui
     }

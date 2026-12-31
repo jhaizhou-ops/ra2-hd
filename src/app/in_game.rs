@@ -409,12 +409,17 @@ impl App {
         // mix running, because the dashboard streams that mix and must not go
         // quiet with the window. Only the untapped fallback sink still needs
         // the players' own gate.
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(own_audio_output))]
         let keep_mixing = crate::audio::tap_output::device_output_live();
-        // The browser build has no tapped output.
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        // The browser and HarmonyOS builds have no tapped output.
+        #[cfg(own_audio_output)]
         let keep_mixing = false;
         crate::audio::speaker_gate::set_window_active(active);
+        // A call or another app's sound stops HarmonyOS's stream for good.
+        #[cfg(target_env = "ohos")]
+        if active {
+            crate::audio::ohos_output::resume();
+        }
         let audible = active || keep_mixing;
         // The score's gate is the audio runtime's
         // ([`AppAudioRuntime::apply_score_output_gate`]): it also answers the

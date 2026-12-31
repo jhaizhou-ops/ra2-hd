@@ -23,7 +23,7 @@ struct Params {
 struct FrameParams {
     rect: vec4f,         // target-pixel (x, y, width, height) of the rounded frame
     border_color: vec4f, // target-space RGB + linear alpha
-    style: vec4f,        // x = corner_radius (px), y = border_width (px)
+    style: vec4f,        // x = corner_radius (px), y = border_width (px), z = opacity
 };
 
 @group(0) @binding(0) var t_source: texture_2d<f32>;
@@ -66,7 +66,7 @@ fn fs_framed(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let border_cov = clamp((outer - inner) / outer, 0.0, 1.0);
     let src = scaled(position.xy);
     let rgb = mix(src.rgb, frame.border_color.rgb, frame.border_color.a * border_cov);
-    return vec4f(rgb, outer);
+    return vec4f(rgb, outer * frame.style.z);
 }
 
 // The target pixel centred on `position`.

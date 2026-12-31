@@ -229,7 +229,7 @@ pub fn pending(screen: &GameScreen, frame_stopped: bool, sim_runtime: &SimHost) 
 }
 
 /// Android BACK acknowledges the single-button failure dialog.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub fn acknowledge(network_failure: &mut Option<NetworkFailureModal>) {
     if let Some(modal) = network_failure.as_mut() {
         modal.acknowledged = true;

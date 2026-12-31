@@ -27,10 +27,11 @@ pub enum ImeTarget {
     InGameConversionName,
     #[cfg(not(any(target_os = "android", target_os = "horizon")))]
     PlayProfiles,
-    /// Android and Horizon: the focused `Edit` of a GUI page, whichever screen
-    /// owns it (`app::input::ime`); the text goes to that screen's own input
-    /// path. It takes the place of the desktop's per-screen targets.
-    #[cfg(any(target_os = "android", target_os = "horizon"))]
+    /// Android, Horizon and HarmonyOS: the focused `Edit` of a GUI page,
+    /// whichever screen owns it (`app::input::ime`); the text goes to that
+    /// screen's own input path. It takes the place of the desktop's per-screen
+    /// targets; on HarmonyOS it covers the pages those leave out.
+    #[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
     Gui,
 }
 
@@ -83,6 +84,11 @@ pub struct ImeState {
     /// edit's text (a password box).
     #[cfg(target_os = "android")]
     android_secret: Option<bool>,
+    /// iOS and HarmonyOS: the page edit the player last tapped. A lobby's chat line keeps
+    /// focus as long as its page shows, so the soft keyboard waits for a tap
+    /// on it and leaves on Return or a tap elsewhere (`app::input::ime::ios`).
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    ios_armed: Option<ImeTarget>,
 }
 
 impl ImeState {
@@ -189,6 +195,17 @@ impl ImeState {
     pub fn cancel(&mut self) {
         self.composition.clear();
         self.cursor = 0;
+    }
+
+    /// iOS and HarmonyOS: the page edit the player last tapped (`app::input::ime::ios`).
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    pub fn ios_armed(&self) -> Option<ImeTarget> {
+        self.ios_armed
+    }
+
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    pub fn set_ios_armed(&mut self, armed: Option<ImeTarget>) {
+        self.ios_armed = armed;
     }
 
     #[cfg(target_os = "android")]

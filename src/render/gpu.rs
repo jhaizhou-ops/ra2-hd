@@ -680,7 +680,7 @@ impl GpuContext {
         }
 
         // Configure the surface with our chosen format and the window's current size.
-        let window_size: winit::dpi::PhysicalSize<u32> = window.inner_size();
+        let window_size: winit::dpi::PhysicalSize<u32> = drawable_size(&window);
         let (present_mode, desired_maximum_frame_latency) = present_settings(true);
         let config: wgpu::SurfaceConfiguration = wgpu::SurfaceConfiguration {
             usage: required_surface_usages,
@@ -931,7 +931,7 @@ impl GpuContext {
     }
 
     /// Whether the window currently owns a render surface.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub fn has_surface(&self) -> bool {
         self.surface
             .lock()
@@ -943,7 +943,7 @@ impl GpuContext {
     /// Device resources survive; no acquisition can recreate the surface until
     /// the next resumed callback explicitly restores it.
     /// https://docs.rs/winit/0.30.13/winit/application/trait.ApplicationHandler.html#method.suspended
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub fn suspend_surface(&mut self) {
         self.handoff.waiter().wait();
         drop(
@@ -963,7 +963,7 @@ impl GpuContext {
     /// enough, it has to be replaced.
     /// Retain the configured dimensions here: the app's existing resize owner
     /// updates the depth and offscreen targets together with the surface.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub fn restore_surface(&mut self) -> anyhow::Result<()> {
         self.handoff.waiter().wait();
         let slot = self
@@ -1237,6 +1237,22 @@ fn watch_device_loss(device: &wgpu::Device) {
     }));
 }
 
+/// The pixels the window's surface covers. winit's iOS `inner_size` is the
+/// safe area, while its view, Metal layer and `Resized` events span the whole
+/// window; the game keeps to the safe area itself (`crate::ios`), so iOS takes
+/// the whole window.
+pub fn drawable_size(window: &winit::window::Window) -> winit::dpi::PhysicalSize<u32> {
+    if cfg!(target_os = "ios") {
+        window.outer_size()
+    } else {
+        window.inner_size()
+    }
+}
+
+/// Inter-stage variables the renderers pass: the batch shader's 14 locations
+/// and the one its point-list pipeline adds.
+const REQUIRED_INTER_STAGE_SHADER_VARIABLES: u32 = 15;
+
 /// The device and queue `adapter` gives the renderers: the native ones', or
 /// with `fallback` the WebGL2 fallback's, which they detect through
 /// [`webgl_fallback`].
@@ -1282,9 +1298,19 @@ async fn request_device(
             ..adapter.limits()
         }
     } else {
+        let default = wgpu::Limits::default();
         wgpu::Limits {
             max_texture_dimension_2d: texture_dim,
-            ..wgpu::Limits::default()
+            // What the renderers pass between stages, not WebGPU's default 16:
+            // the batch shader's 14 locations (0..=13) and the one its
+            // point-list pipeline adds. The iOS simulator offers exactly 15;
+            // an adapter below that still fails here, at start-up.
+            max_inter_stage_shader_variables: adapter
+                .limits()
+                .max_inter_stage_shader_variables
+                .min(default.max_inter_stage_shader_variables)
+                .max(REQUIRED_INTER_STAGE_SHADER_VARIABLES),
+            ..default
         }
     };
     let required_features = if fallback {
@@ -1302,10 +1328,76 @@ async fn request_device(
             label: Some("RA2 Device"),
             required_features,
             required_limits,
+            // HarmonyOS counts the blocks the allocator reserves against the
+            // app, used or not; the default takes 128-256 MiB at a time.
+            #[cfg(target_env = "ohos")]
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         })
         .await
         .context("Failed to create wgpu device")
+        .inspect(|(device, _)| {
+            #[cfg(target_env = "ohos")]
+            watch_memory(device.clone());
+            #[cfg(not(target_env = "ohos"))]
+            let _ = device;
+        })
+}
+
+/// HarmonyOS: log the process's memory and what the GPU allocator holds
+/// whenever either moves by 64 MiB, from a thread of its own. The system ends
+/// an app past its limit without a crash report, so the log's last reading
+/// says what had grown. The mapped game files' pages are dropped here too.
+#[cfg(target_env = "ohos")]
+fn watch_memory(device: wgpu::Device) {
+    const STEP: u64 = 64 << 20;
+    const LARGEST: usize = 14;
+    /// Half a minute between drops of the mapped files' pages.
+    const RELEASE_TICKS: u64 = 15;
+    let _ = std::thread::Builder::new()
+        .name("memory watch".into())
+        .spawn(move || {
+            let mut logged = (0u64, 0u64);
+            for tick in 1u64.. {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if tick.is_multiple_of(RELEASE_TICKS) {
+                    crate::assets::mix_archive::mapped_pages::release();
+                }
+                let (peak, resident) =
+                    crate::util::android_memory::resident_kib().unwrap_or_default();
+                let resident = resident << 10;
+                let Some(report) = device.generate_allocator_report() else {
+                    continue;
+                };
+                let reserved = report.total_reserved_bytes;
+                if resident.abs_diff(logged.0) < STEP && reserved.abs_diff(logged.1) < STEP {
+                    continue;
+                }
+                logged = (resident, reserved);
+                let mut by_name = std::collections::BTreeMap::<&str, (u64, u32)>::new();
+                for allocation in &report.allocations {
+                    let entry = by_name.entry(allocation.name.as_str()).or_default();
+                    entry.0 += allocation.size;
+                    entry.1 += 1;
+                }
+                let mut by_name: Vec<_> = by_name.into_iter().collect();
+                by_name.sort_unstable_by_key(|&(_, (bytes, _))| std::cmp::Reverse(bytes));
+                let largest: Vec<String> = by_name
+                    .iter()
+                    .take(LARGEST)
+                    .map(|(name, (bytes, count))| format!("{name} {} MiB x{count}", bytes >> 20))
+                    .collect();
+                log::info!(
+                    "Memory: resident {} MiB (peak {} MiB); GPU {} MiB used of {} MiB in {} blocks: {}",
+                    resident >> 20,
+                    peak >> 10,
+                    report.total_allocated_bytes >> 20,
+                    reserved >> 20,
+                    report.blocks.len(),
+                    largest.join(", "),
+                );
+            }
+        });
 }
 
 /// What the shader compiler said, if it refused a pipeline that reads

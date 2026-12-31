@@ -231,14 +231,14 @@ pub fn compute_layout(screen_w: u32, screen_h: u32) -> MainMenuShellLayout {
 }
 
 /// VERA's widescreen main menu (`[VERA] WideMainMenu=`): the 800x600 shell
-/// scaled to the window's height, with its right panel at the window's right
-/// edge and the lower strip across the rest. The movie keeps its shape and
-/// stays where the 4:3 page has it, which is the middle of the space left of
-/// the panel, so a box centred over it needs no placing of its own. None in a
-/// window no wider than 4:3.
+/// scaled to the window's height, with its right panel at the right of what
+/// the screen shows and the lower strip across the rest. The movie keeps
+/// its shape and stays where the 4:3 page has it, which is the middle of the
+/// space left of the panel, so a box centred over it needs no placing of its
+/// own. None in a window no wider than 4:3.
 pub fn compute_wide_layout(screen_w: u32, screen_h: u32) -> Option<MainMenuShellLayout> {
     let docked = crate::ui::shell::menu_page::wide_scale(screen_w as i32, screen_h as i32)?;
-    let spare = docked.dialog_rect().x;
+    let spare = docked.spare_left();
     let base = compute_layout(SHELL_BASE_W as u32, SHELL_BASE_H as u32);
     let mut layout = base.scaled_rects(docked);
     layout.movie = docked.centred().scale_rect(base.movie);

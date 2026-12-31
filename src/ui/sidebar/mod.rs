@@ -26,7 +26,7 @@ pub use power_bar_anim::PowerBarAnimState;
 pub use sidebar_view::ArmedSidebarEntry;
 pub use sidebar_view::append_added_grids;
 #[cfg(any(
-    target_os = "android",
+    native_hud,
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
 pub use sidebar_view::strip_items;

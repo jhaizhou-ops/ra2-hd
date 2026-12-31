@@ -124,7 +124,7 @@ pub(crate) fn rebuild(
         MatchLayoutFile::from_layers(sidebar.mod_layout_ini(), player.as_ref());
     // The browser's touch HUD plays under its own layout (`app::mobile_hud`).
     #[cfg(any(
-        target_os = "android",
+        native_hud,
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]
     if let Some(hud) = crate::app::mobile_hud::layout(platform) {

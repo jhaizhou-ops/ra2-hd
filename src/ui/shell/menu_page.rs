@@ -262,14 +262,15 @@ impl MenuPageLayout {
     /// How far a wide page moves its content left, in whole authored
     /// pixels, to keep it in the middle of the space left of the panel.
     pub fn wide_shift(&self) -> i32 {
-        let spare = self.scale.dialog_rect().x as f32 / self.scale.factor();
+        let spare = self.scale.spare_left() as f32 / self.scale.factor();
         spare.floor() as i32 / 2
     }
 
     /// This page, laid out on [`wide_scale`], as a wide one: its status line
-    /// and lower strip from the window's left edge.
+    /// from the left of what the screen shows, and its lower strip from the
+    /// window's left edge.
     pub fn widened(mut self) -> Self {
-        self.status_help.x -= self.scale.dialog_rect().x;
+        self.status_help.x -= self.scale.spare_left();
         self.lower_strip.x = 0;
         self.lower_strip.w = self.right_panel.top.x;
         self
@@ -363,7 +364,7 @@ pub fn compute_wide_layout(
 /// in a window no wider than 4:3.
 pub fn wide_scale(screen_w: i32, screen_h: i32) -> Option<ShellScale> {
     let docked = crate::ui::shell::geom::shell_scale(screen_w, screen_h).anchored_right();
-    (docked.dialog_rect().x > 0).then_some(docked)
+    (docked.spare_left() > 0).then_some(docked)
 }
 
 /// The page on `scale`'s mapping into a `screen_w`x`screen_h` window: the

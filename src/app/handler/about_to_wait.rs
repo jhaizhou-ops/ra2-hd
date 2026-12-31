@@ -7,6 +7,9 @@
 
 use super::*;
 
+/// How often startup looks for the end of a worker's slice.
+const WORKER_LOOK: std::time::Duration = std::time::Duration::from_millis(16);
+
 enum ServiceWake {
     Return,
     Wake(Option<Instant>),
@@ -14,6 +17,18 @@ enum ServiceWake {
 
 impl App {
     pub(super) fn run_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // iOS never ends the event loop: a quit the game asked for ends the
+        // process here, after what `exiting` and `finish_run` do elsewhere.
+        #[cfg(target_os = "ios")]
+        if crate::app::headless::take_ios_quit() {
+            self.exiting(event_loop);
+            if let Err(error) = self.finish_run() {
+                log::error!("VERA20k exited with an error: {error:#}");
+            }
+            log::info!("VERA20k shut down cleanly");
+            log::logger().flush();
+            std::process::exit(0);
+        }
         if self.about_to_wait_startup(event_loop) {
             return;
         }
@@ -59,7 +74,19 @@ impl App {
             .as_ref()
             .is_some_and(|job| !job.may_resume())
         {
-            event_loop.set_control_flow(ControlFlow::Poll);
+            let awaits_worker = self
+                .pending_initialization
+                .as_ref()
+                .is_some_and(super::super::initialize::InitializationJob::awaits_worker);
+            // No frame runs yet to keep the window on the screen's coordinates
+            // through a turn or an iPhone Duo's fold.
+            #[cfg(target_os = "ios")]
+            crate::ios::fill_screen();
+            event_loop.set_control_flow(if awaits_worker {
+                ControlFlow::WaitUntil(Instant::now() + WORKER_LOOK)
+            } else {
+                ControlFlow::Poll
+            });
             return true;
         }
         if let Some(job) = self.pending_initialization.take() {
@@ -481,9 +508,10 @@ impl App {
                 shell_scroll_wake
             };
             // Android's input method commits text without waking winit
-            // (winit#4673), so keep polling while its keyboard is up.
+            // (winit#4673); wake at 60 Hz instead of busy-spinning in Poll.
             let flow = if crate::app::input::ime::keyboard_active(state) {
-                ControlFlow::Poll
+                let ime_wake = Instant::now() + std::time::Duration::from_millis(16);
+                ControlFlow::WaitUntil(wake.map_or(ime_wake, |w| w.min(ime_wake)))
             } else {
                 wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
             };
@@ -843,7 +871,19 @@ impl App {
                         &state.match_state,
                         now,
                     );
-                    let wake = state.platform.redraw_gate.probe_wake(now, frame_due);
+                    let service_wake = if cfg!(native_hud)
+                        && (*state.frontend.chrome.screen() != GameScreen::InGame
+                            || state.match_state.paused())
+                    {
+                        crate::app::match_runtime::frame_pacer::ANDROID_IDLE_WAKE
+                    } else {
+                        crate::app::match_runtime::frame_pacer::SERVICE_WAKE
+                    };
+                    let wake = state.platform.redraw_gate.probe_wake_with_service(
+                        now,
+                        frame_due,
+                        service_wake,
+                    );
                     event_loop.set_control_flow(ControlFlow::WaitUntil(
                         shell_scroll_wake.map_or(wake, |service| service.min(wake)),
                     ));

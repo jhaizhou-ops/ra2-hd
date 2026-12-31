@@ -350,8 +350,9 @@ log = { workspace = true }
 parley = { version = "0.12", default-features = false, features = ["std"] }
 # Glyph outlines for the runs parley shapes, through the same skrifa parley
 # reads them with. Classic uses the whole-pixel path and Noto uses coverage
-# (src/render/text_engine/pixels.rs).
-swash = { version = "0.2.10", default-features = false, features = ["std", "render"] }
+# (src/render/text_engine/pixels.rs); with HD art on, VERA draws them smooth
+# at the window's pixels through swash's renderer (`render`).
+swash = { version = "0.2.10", default-features = false, features = ["std", "scale", "render"] }
 
 # --- Image processing ---
 # Used for texture atlas creation and debug image output, not for asset parsing.
@@ -365,7 +366,15 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 # (same team behind cpal). Covers all RA2 needs: SFX, music, volume control.
 # Playback only: the engine decodes its own audio and hands rodio PCM buffers, so
 # rodio's decoders (symphonia), dither and microphone recording stay off.
-rodio = { version = "0.22", default-features = false, features = ["playback"] }
+rodio = { version = "0.22", default-features = false }
+
+# CPAL playback everywhere CPAL has a host. HarmonyOS has none (its
+# target_os is "linux", which would pick ALSA): it plays the same rodio mixer
+# through OHAudio instead (src/audio/ohos_output.rs).
+[target.'cfg(not(target_env = "ohos"))'.dependencies.rodio]
+version = "0.22"
+default-features = false
+features = ["playback"]
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Stage a replay and its map before publishing the directory.
@@ -398,7 +407,7 @@ wgpu = { workspace = true, features = ["webgl"] }
 # existing core dependency already pins the same libc version in Cargo.lock.
 libc = "0.2"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 # Read X11 input focus independently of keyboard grabs. Already used by winit.
 x11-dl = "2.21"
 # Probe Wayland compositor globals for server-side decoration quirks
@@ -426,8 +435,8 @@ winit = { workspace = true, features = ["android-game-activity"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSBitmapImageRep", "NSButton", "NSColor", "NSControl", "NSCursor", "NSEvent", "NSFont", "NSImage", "NSImageRep", "NSImageView", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSTextField", "NSView", "NSWindow", "objc2-core-foundation", "block2"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSGeometry", "NSLocale", "NSString", "NSURL", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSBitmapImageRep", "NSButton", "NSColor", "NSControl", "NSCursor", "NSEvent", "NSFont", "NSImage", "NSImageRep", "NSImageView", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSTextField", "NSView", "NSWindow", "objc2-core-foundation", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSGeometry", "NSLocale", "NSOperation", "NSString", "NSURL", "objc2-core-foundation", "block2"] }
 
 # --- Clipboard ---
 # The random-map dialog copies and pastes share codes (src/app/os_clipboard.rs).
@@ -435,7 +444,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # (Wayland through XWayland). Default features are off, which leaves out image
 # support and its `image` crate. arboard has no Android or browser backend, so
 # those builds have no clipboard.
-[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+[target.'cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
 arboard = { version = "3.7", default-features = false }
 
 # --- Windows memory allocator ---

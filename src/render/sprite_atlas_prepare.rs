@@ -4,15 +4,21 @@ use super::*;
 use crate::render::picture_atlas::PictureSources;
 
 /// The decoded game-pixel frames of the picture files drawn together, at
-/// most, on Android: a file group's decoded frames are held while its sprites
-/// are drawn, then released. Each is 5 bytes a canvas pixel and the cache
-/// holds a whole map's worth otherwise (docs/en/android.md, "Memory at match
-/// start"). Elsewhere every file is one group.
-#[cfg(target_os = "android")]
+/// most, on a phone or tablet: a file group's decoded frames are held while
+/// its sprites are drawn, then released. Each is 5 bytes a canvas pixel and
+/// the cache holds a whole map's worth otherwise (docs/en/android.md, "Memory
+/// at match start"); iOS ends an app past its memory limit without a crash
+/// report. Elsewhere every file is one group.
+#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
 const PICTURE_DECODE_CHUNK_BYTES: u64 = 192 << 20;
 #[cfg(target_os = "horizon")]
 const PICTURE_DECODE_CHUNK_BYTES: u64 = 128 << 20;
-#[cfg(not(any(target_os = "android", target_os = "horizon")))]
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "horizon",
+    target_env = "ohos"
+)))]
 const PICTURE_DECODE_CHUNK_BYTES: u64 = u64::MAX;
 
 /// Split files whose decoded frames take `bytes` each into consecutive groups
@@ -107,11 +113,31 @@ pub fn prepare_sprite_atlas(
     // VERA-only, experimental (docs/en/picture-model-art.md): None unless some
     // art section declares Picture=.
     let mut picture_routes = PictureRoutes::new(art, rules, asset_manager, theater_name);
-    let browser_pictures = cfg!(all(
-        feature = "wasm",
-        target_arch = "wasm32",
-        target_os = "unknown"
+    // HarmonyOS runs the game on its UI thread, as a browser does, and ends
+    // an app whose UI thread is held 6 seconds: a map's HD pictures decode in
+    // the same bounded batches between frames.
+    let browser_pictures = cfg!(any(
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+        target_env = "ohos"
     ));
+    // The browser alone decodes the buildings' bounds pictures one at a
+    // time, keeping no more than one building's in its wasm memory. HarmonyOS
+    // decodes them side by side on the worker pool (`prefetch`), as Android
+    // and iOS do: one after another they held its UI thread past 6 seconds.
+    let serial_bounds = cfg!(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"));
+    // HarmonyOS, while a match plays: a new building's bounds pictures are
+    // only located here and measured on the growth's picture thread
+    // (`ShpAtlasUpload::draw_picture_batches_off_thread`); the batches below
+    // decode the same files again for their frames anyway.
+    #[cfg(target_env = "ohos")]
+    let defer_bounds = previous_atlas.is_some();
+    #[cfg(not(target_env = "ohos"))]
+    let defer_bounds = false;
+    #[cfg(target_env = "ohos")]
+    let mut deferred_bounds: Vec<(
+        String,
+        [Option<crate::render::picture_atlas::LocatedPicture>; 3],
+    )> = Vec::new();
     let mut pictures = PictureSources::default();
     let mut object_sources = insert_new_object_keys(
         &mut needed,
@@ -415,8 +441,11 @@ pub fn prepare_sprite_atlas(
     // and bib pictures the bounds below fold, decoded side by side.
     // Horizon also needs a bounded first pass. Avoid retaining the entire
     // set of decoded building pictures before chunked atlas construction.
-    let bounded_bounds = browser_pictures || cfg!(target_os = "horizon");
-    if !bounded_bounds && let Some(routes) = picture_routes.as_ref() {
+    let bounded_bounds = serial_bounds || cfg!(target_os = "horizon");
+    if !bounded_bounds
+        && !defer_bounds
+        && let Some(routes) = picture_routes.as_ref()
+    {
         let sources: Vec<PictureSource> = new_objects
             .iter()
             .filter(|(type_id, _)| !building_type_bounds.contains_key(type_id))
@@ -462,6 +491,22 @@ pub fn prepare_sprite_atlas(
             // decodes the compressed files later in bounded batches.
             if bounded_bounds {
                 pictures = PictureSources::default();
+            }
+            #[cfg(target_env = "ohos")]
+            if defer_bounds {
+                let locate = |source: &PictureSource| {
+                    crate::render::picture_atlas::locate_picture(
+                        source,
+                        routes.art,
+                        asset_manager,
+                        theater_name,
+                    )
+                };
+                deferred_bounds.push((
+                    type_id.clone(),
+                    [locate(&body), buildup.as_ref().and_then(locate), bib.and_then(locate)],
+                ));
+                continue;
             }
             let bounds = pictures.building_bounds(
                 routes.art,
@@ -1255,7 +1300,7 @@ pub fn prepare_sprite_atlas(
                 }
             }
             let mut hd_files = HashSet::new();
-            for (frame, _) in &new_frames {
+            for (frame, _source) in &new_frames {
                 let file = (frame.file.clone(), frame.size);
                 if !hd_files.insert(file.clone()) {
                     continue;
@@ -1298,9 +1343,9 @@ pub fn prepare_sprite_atlas(
     }
     // The decoded pictures are done with; freeing a map's worth of them takes
     // a while, so a worker does it.
-    // On Android they go now, and the allocator's freed pages with them: the
-    // atlas upload that follows must not stack on this stage's memory.
-    #[cfg(target_os = "android")]
+    // On a phone or tablet they go now, and the allocator's freed pages with
+    // them: the atlas upload that follows must not stack on this stage's memory.
+    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     {
         drop(pictures);
         crate::util::android_memory::release_free_memory();
@@ -1309,7 +1354,12 @@ pub fn prepare_sprite_atlas(
     {
         drop(pictures);
     }
-    #[cfg(not(any(target_os = "android", target_os = "horizon")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "horizon",
+        target_env = "ohos"
+    )))]
     if prepared_pictures.frames.is_empty() {
         drop(pictures);
     } else {
@@ -1402,6 +1452,7 @@ pub fn prepare_sprite_atlas(
                 raster.render_palettes.len() - 1
             });
         raster.keys.push(ShpRasterKey {
+            house: remap,
             infantry: shp_key_is_infantry(&key, rules),
             required: cell_drawer_type_ids.contains(&key.type_id.to_ascii_uppercase()),
             source: raster.sources.len() - 1,
@@ -1436,6 +1487,10 @@ pub fn prepare_sprite_atlas(
             load_harvest_overlay,
             pictures: prepared_pictures,
             picture_batches,
+            #[cfg(target_env = "ohos")]
+            drawn_picture_batches: Vec::new(),
+            #[cfg(target_env = "ohos")]
+            deferred_bounds,
             picture_unrenderable,
         },
     )

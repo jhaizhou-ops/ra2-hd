@@ -55,6 +55,9 @@ pub struct ShellSurfacePresenter {
     bind_group: wgpu::BindGroup,
     effects_bind_group: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
+    /// Direct sRGB presentation pipeline (IEC 61966-2-1 exact inverse sRGB),
+    /// eliminating intermediate `presented_texture` + full-screen texture copy.
+    direct_srgb_pipeline: Option<wgpu::RenderPipeline>,
     /// The same presentation that reads `effects` (`fs_effects`).
     effects_pipeline: wgpu::RenderPipeline,
     surface_format: wgpu::TextureFormat,
@@ -119,6 +122,9 @@ impl ShellSurfacePresenter {
             encoded_format,
             "fs_effects",
         );
+        let direct_srgb_pipeline = (!super::gpu::webgl_fallback(gpu.device())
+            && surface_format.has_srgb_suffix())
+        .then(|| create_direct_srgb_pipeline(gpu.device(), &bind_group_layout, surface_format));
         let targets = create_targets(
             gpu.device(),
             &bind_group_layout,
@@ -143,6 +149,7 @@ impl ShellSurfacePresenter {
             bind_group: targets.bind_group,
             effects_bind_group: targets.effects_bind_group,
             pipeline,
+            direct_srgb_pipeline,
             effects_pipeline,
             surface_format,
             encoded_format,
@@ -154,6 +161,24 @@ impl ShellSurfacePresenter {
     /// Clone the sRGB offscreen view used by the existing shell painters.
     pub fn source_render_view(&self) -> wgpu::TextureView {
         self.source_render_view.clone()
+    }
+
+    /// Stage `source_texture` in place without copying when no software cursor
+    /// will draw over it; `PresentedFrameCache::retain_presented` copies it
+    /// lazily only if a modal or screenshot later reads it.
+    pub fn stage_in_place_composition(
+        &self,
+        cache: &super::screenshot::PresentedFrameCache,
+        frame: (u32, u32),
+    ) {
+        cache.stage_in_place_composition(
+            &self.source_texture,
+            self.surface_format,
+            frame.0,
+            frame.1,
+            self.width,
+            self.height,
+        );
     }
 
     /// Retain a completed shell composition at the same pre-cursor boundary as
@@ -228,7 +253,13 @@ impl ShellSurfacePresenter {
     /// Quantize the completed shell and copy its encoded bytes to the surface,
     /// or to a smaller target (a zoomed match frame) from the top-left corner.
     pub fn encode_present(&self, encoder: &mut wgpu::CommandEncoder, destination: &wgpu::Texture) {
-        self.encode_present_with_group(encoder, destination, &self.pipeline, &self.bind_group);
+        self.encode_present_with_group(
+            encoder,
+            destination,
+            &self.pipeline,
+            self.direct_srgb_pipeline.as_ref(),
+            &self.bind_group,
+        );
     }
 
     /// Present with native 16-bit surface effects. The effects buffer is
@@ -250,6 +281,8 @@ impl ShellSurfacePresenter {
             encoder,
             destination,
             &self.effects_pipeline,
+            // The direct pass draws `fs_main`, which leaves the effects out.
+            None,
             &self.effects_bind_group,
         );
     }
@@ -259,6 +292,7 @@ impl ShellSurfacePresenter {
         encoder: &mut wgpu::CommandEncoder,
         destination: &wgpu::Texture,
         pipeline: &wgpu::RenderPipeline,
+        direct_pipeline: Option<&wgpu::RenderPipeline>,
         bind_group: &wgpu::BindGroup,
     ) {
         debug_assert!(destination.width() <= self.width);
@@ -268,6 +302,39 @@ impl ShellSurfacePresenter {
             destination.usage().contains(wgpu::TextureUsages::COPY_DST),
             "shell presentation destination lacks COPY_DST"
         );
+
+        if let Some(direct_pipeline) = direct_pipeline
+            && destination.width() == self.width
+            && destination.height() == self.height
+            && destination.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            let target_view = destination.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("Direct sRGB shell presentation view"),
+                format: Some(self.surface_format),
+                usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+                ..Default::default()
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Active retail RGB565 shell presentation (direct sRGB)"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(direct_pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            return;
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -392,6 +459,11 @@ fn create_targets(
         usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
         ..Default::default()
     });
+    // The window's own format, written through its encoded-byte view, so
+    // each frame's copy into the window is between equal formats. Huawei's
+    // Maleoon driver (Pura X) loses a unorm-to-sRGB copy from a texture that
+    // is drawn again after it: the second frame's copy kept a few hundred
+    // pixels, the third none, and the main menu showed scattered dots.
     let presented_texture = device.create_texture(&wgpu::TextureDescriptor {
         texture_binding_view_dimension: None,
         label: Some("Stock shell quantized presentation surface"),
@@ -399,9 +471,9 @@ fn create_targets(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: encoded_format,
+        format: surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
+        view_formats: super::webgl::view_formats(device, &[encoded_format]),
     });
     let presented_view = presented_texture.create_view(&wgpu::TextureViewDescriptor {
         label: Some("Stock shell quantized presentation view"),
@@ -521,6 +593,69 @@ pub fn shader_source(webgl: bool) -> String {
     } else {
         SHADER_SOURCE.to_owned()
     }
+}
+
+fn direct_srgb_shader_source() -> String {
+    const LINEAR_CONV: &str = r#"
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+"#;
+    let body = SHADER_SOURCE.replace(
+        "return vec4f(presented) / 255.0;",
+        "let s = vec4f(presented) / 255.0;
+    return vec4f(srgb_channel_to_linear(s.r), srgb_channel_to_linear(s.g), srgb_channel_to_linear(s.b), s.a);",
+    );
+    format!("{LINEAR_CONV}
+{body}")
+}
+
+fn create_direct_srgb_pipeline(
+    device: &wgpu::Device,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    surface_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let source = direct_srgb_shader_source();
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Stock shell RGB565 direct sRGB presentation shader"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Stock shell RGB565 direct sRGB presentation pipeline layout"),
+        bind_group_layouts: &[Some(bind_group_layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Stock shell RGB565 direct sRGB presentation pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn create_pipeline(

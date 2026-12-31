@@ -64,7 +64,7 @@ pub fn sync(
 /// takes the keys: `wol_key` reaches [`key_press`] with no page dialog
 /// over it, so its edits are the ones the input method edits
 /// (`app::input::ime`).
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
 pub fn ime_gui(wol: Option<&WolVisit>) -> Option<&vera20k_gui::Gui> {
     lobby(wol)
         .filter(|lobby| lobby.interactive())
@@ -260,7 +260,7 @@ fn pointer(
     let lobby_effects = lobby.ui.pointer(x, y, press);
     // Android/Horizon: a press that lands on one of the lobby's edits arms the keyboard
     // for its own dialog (`0x113`).
-    #[cfg(any(target_os = "android", target_os = "horizon"))]
+    #[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
     if press == Some(true) && lobby.ui.gui().pressed_edit() {
         crate::util::android_ime::arm(crate::ui::wol_lobby::DIALOG.0);
         crate::util::android_ime::request_show();

@@ -172,6 +172,10 @@ pub struct SoftwareCursor {
     art: MouseArt,
     /// Tells this load's art from another's.
     art_id: u64,
+    /// VERA's HD art: the cursors from the art pack's picture of mouse.sha
+    /// (`interface_picture::find_in_pack`), shown in these ones' place while
+    /// HD art is on ([`Self::shown`]).
+    hd: Option<Box<SoftwareCursor>>,
 }
 
 pub struct PlanningBadge {
@@ -181,11 +185,21 @@ pub struct PlanningBadge {
 }
 
 impl SoftwareCursor {
+    /// The cursors this frame shows: the HD art pack's while HD art is on
+    /// (`hd_switch::interface`), else these. Their art has its own
+    /// [`Self::art_id`], so the window system takes its images again.
+    fn shown(&self) -> &Self {
+        match &self.hd {
+            Some(hd) if crate::render::hd_switch::interface() => hd,
+            _ => self,
+        }
+    }
+
     /// Frames 433/434 are rows 76/77's `StartFrame`, which the planning draw
     /// reads through `MouseClass::GetCursorBaseFrame` (`0x005BDB90`, small
     /// flag 0) from `0x00731CE0`/`0x00731CD0`.
     pub fn planning_badge(&self, frame: usize) -> Option<&PlanningBadge> {
-        self.planning_badges.get(frame.checked_sub(433)?)?.as_ref()
+        self.shown().planning_badges.get(frame.checked_sub(433)?)?.as_ref()
     }
     /// The cursor and frame a planning node shows while hovered:
     /// PlanMgr63AC41..4E asks row 0 with the small flag, so the static small
@@ -199,25 +213,44 @@ impl SoftwareCursor {
     }
 
     pub fn art_id(&self) -> u64 {
-        self.art_id
+        self.shown().art_id
     }
 
     /// `frame` of `id` for the window system, `scale` window pixels to a
     /// mouse.sha pixel.
     pub fn os_image(&self, id: CursorId, frame: usize, scale: f32) -> Option<OsCursorImage> {
-        let sequence = self.get(id)?;
+        let shown = self.shown();
+        let sequence = shown.get(id)?;
         let shp_frame = sequence.frames.get(frame)?.shp_frame;
-        self.art.os_image(shp_frame, sequence.hotspot, scale)
+        shown.art.os_image(shp_frame, sequence.hotspot, scale)
+    }
+
+    /// The texture of frame `frame` of `id`.
+    pub fn texture(
+        &self,
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        id: CursorId,
+        frame: usize,
+    ) -> Option<&BatchTexture> {
+        let shown = self.shown();
+        let frame = shown.get(id)?.frames.get(frame)?;
+        frame
+            .texture
+            .get_or_init(|| shown.art.texture(gpu, batch, frame.shp_frame))
+            .as_ref()
     }
 
     /// Look up a cursor sequence by id, falling back to Default if not found.
     pub fn get(&self, id: CursorId) -> Option<&SoftwareCursorSequence> {
-        if self.ares {
-            return ares::lookup(&self.sequences, id);
+        let shown = self.shown();
+        if shown.ares {
+            return ares::lookup(&shown.sequences, id);
         }
-        self.sequences
+        shown
+            .sequences
             .get(&id)
-            .or_else(|| self.sequences.get(&CursorId::Default))
+            .or_else(|| shown.sequences.get(&CursorId::Default))
     }
 }
 
@@ -225,7 +258,9 @@ impl SoftwareCursor {
 pub struct SoftwareCursorFrame {
     /// Its frame of mouse.sha.
     shp_frame: usize,
-    pub texture: BatchTexture,
+    /// Made when the frame is first drawn ([`SoftwareCursor::texture`]): a
+    /// match shows few of the hundreds, and the HD ones take 100 MiB.
+    texture: std::sync::Arc<std::sync::OnceLock<Option<BatchTexture>>>,
     pub width: f32,
     pub height: f32,
 }
@@ -699,6 +734,11 @@ const CURSOR_DEFS: &[(CursorId, usize, usize, u64, CursorHotspot)] = &[
 
 /// The action sheet read by the YR cursor table and existing cursor pictures.
 fn load_mouse_sha(asset_manager: &AssetManager) -> Option<ShpFile> {
+    load_mouse_sha_file(asset_manager).map(|(_, shp)| shp)
+}
+
+/// [`load_mouse_sha`] with the bytes it was read from.
+fn load_mouse_sha_file(asset_manager: &AssetManager) -> Option<(Vec<u8>, ShpFile)> {
     // MouseClass::One_Time (0x005BDF30) loads MOUSE.SHA and nothing else;
     // MouseClass__FreeCursorShapes (0x005BE940) frees it at shutdown, which
     // dropping this owner covers.
@@ -709,16 +749,32 @@ fn load_mouse_sha(asset_manager: &AssetManager) -> Option<ShpFile> {
                 return None;
             }
             log::debug!("Mouse cursor shape resolved from {}", asset.source);
-            Some(shp)
+            Some((asset.bytes.to_vec(), shp))
         })
     } else if let Some(load) = asset_manager.load_file_from_mix("mouse.sha") {
-        ShpFile::from_bytes(&load.bytes).ok()
+        let shp = ShpFile::from_bytes(&load.bytes).ok()?;
+        Some((load.bytes.to_vec(), shp))
     } else {
-        asset_manager
-            .get_ref("mouse.sha")
-            .and_then(|bytes| ShpFile::from_bytes(bytes).ok())
+        let bytes = asset_manager.get_ref("mouse.sha")?;
+        Some((bytes.to_vec(), ShpFile::from_bytes(bytes).ok()?))
     }
-    .filter(|shp| !shp.frames.is_empty())
+    .filter(|(_, shp)| !shp.frames.is_empty())
+}
+
+/// VERA's HD art (`docs/en/hd-art.md`, "HD interface"): the art pack's
+/// picture of mouse.sha, as the cursors' art.
+fn hd_mouse_art(assets: &AssetManager) -> Option<MouseArt> {
+    let (bytes, shp) = load_mouse_sha_file(assets)?;
+    let original = Some(crate::render::interface_picture::ArtShape::of_shp(&shp));
+    let found = crate::render::interface_picture::find_in_pack("mouse.sha", &bytes, original)?;
+    Some(MouseArt {
+        canvas: found.canvas,
+        frames: found.picture.frames.len(),
+        pixels: MousePixels::Picture {
+            picture: found.picture,
+            scale: found.scale,
+        },
+    })
 }
 
 /// The interface picture for either cursor sheet (`docs/en/picture-model-art.md`).
@@ -863,18 +919,27 @@ impl MouseArt {
 
 /// `sizes` gives `mouse.png`'s `PictureSize=` (`render::interface_picture`).
 pub fn build_software_cursor(
-    gpu: &GpuContext,
-    batch: &BatchRenderer,
     asset_manager: &AssetManager,
     sizes: crate::render::interface_picture::PictureSizes<'_>,
 ) -> Option<SoftwareCursor> {
     let art = load_mouse_shape(asset_manager, sizes)?;
+    // The pack's picture stands for mouse.sha's bytes alone: a mod's own
+    // mouse.png keeps its cursors with HD art on as well.
+    let from_shp = matches!(art.pixels, MousePixels::Shp { .. });
+    let mut cursor = software_cursor_of(art)?;
+    if from_shp {
+        cursor.hd = hd_mouse_art(asset_manager)
+            .and_then(|art| software_cursor_of(art))
+            .map(Box::new);
+    }
+    Some(cursor)
+}
 
+/// The battlefield's cursors drawn from `art`.
+fn software_cursor_of(art: MouseArt) -> Option<SoftwareCursor> {
     let mut sequences: HashMap<CursorId, SoftwareCursorSequence> = HashMap::new();
     for &(id, start, count, interval_ms, hotspot) in CURSOR_DEFS {
-        if let Some(seq) =
-            build_cursor_sequence(gpu, batch, &art, start, count, interval_ms, hotspot)
-        {
+        if let Some(seq) = build_cursor_sequence(&art, start, count, interval_ms, hotspot) {
             sequences.insert(id, seq);
         } else if id == CursorId::Default {
             // Default cursor must load successfully — bail if it fails.
@@ -889,6 +954,7 @@ pub fn build_software_cursor(
         ares: false,
         art,
         art_id: next_art_id(),
+        hd: None,
     })
 }
 
@@ -933,8 +999,6 @@ fn load_ra2_shell_art(
 /// game.exe 0x511F7D..0x511FBB installs MOUSE.SHP frame zero at (0, 0).
 /// The match loads its action sequences separately.
 pub fn build_ra2_shell_cursor(
-    gpu: &GpuContext,
-    batch: &BatchRenderer,
     assets: &AssetManager,
     sizes: crate::render::interface_picture::PictureSizes<'_>,
 ) -> Option<SoftwareCursor> {
@@ -945,13 +1009,14 @@ pub fn build_ra2_shell_cursor(
         MousePixels::Picture { picture, .. } => picture.frames.truncate(1),
     }
     art.frames = 1;
-    let sequence = build_cursor_sequence(gpu, batch, &art, 0, 1, 0, CursorHotspot::TopLeft)?;
+    let sequence = build_cursor_sequence(&art, 0, 1, 0, CursorHotspot::TopLeft)?;
     Some(SoftwareCursor {
         sequences: HashMap::from([(CursorId::Default, sequence)]),
         planning_badges: [None, None],
         ares: false,
         art,
         art_id: next_art_id(),
+        hd: None,
     })
 }
 
@@ -961,8 +1026,6 @@ pub use ares::{build_ares_software_cursor, vanilla_row};
 mod ares;
 
 fn build_cursor_sequence(
-    gpu: &GpuContext,
-    batch: &BatchRenderer,
     art: &MouseArt,
     start: usize,
     count: usize,
@@ -971,7 +1034,7 @@ fn build_cursor_sequence(
 ) -> Option<SoftwareCursorSequence> {
     let mut frames = Vec::new();
     for frame_idx in start..start + count {
-        if let Some(frame) = build_cursor_frame(gpu, batch, art, frame_idx) {
+        if let Some(frame) = build_cursor_frame(art, frame_idx) {
             frames.push(frame);
         }
     }
@@ -1016,19 +1079,13 @@ fn hotspot_offset(hotspot: CursorHotspot, width: u16, height: u16) -> [f32; 2] {
     }
 }
 
-fn build_cursor_frame(
-    gpu: &GpuContext,
-    batch: &BatchRenderer,
-    art: &MouseArt,
-    frame_idx: usize,
-) -> Option<SoftwareCursorFrame> {
+fn build_cursor_frame(art: &MouseArt, frame_idx: usize) -> Option<SoftwareCursorFrame> {
     if frame_idx >= art.frames {
         return None;
     }
-    let texture = art.texture(gpu, batch, frame_idx)?;
     Some(SoftwareCursorFrame {
         shp_frame: frame_idx,
-        texture,
+        texture: Default::default(),
         width: art.canvas[0] as f32,
         height: art.canvas[1] as f32,
     })

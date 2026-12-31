@@ -2,18 +2,24 @@
 
 A VERA-only switch for the battlefield and the sidebar. With HD art on and an
 HD art pack installed, the battlefield draws buildings, infantry, effects, the
-map's tiles, overlays, trees and voxel units from 2x art (upscaled by AI, for
-example), from 100% zoom up and sharpest at 200%, and the sidebar
-draws its cameos and frame from HD pictures. A pack can also lay the map's
-ground from seamless materials, zoomed out too
-([Ground materials](#ground-materials)). The pack is off by default.
+map's tiles, overlays, trees and voxel units from 2x art (the ground, voxel
+units and pictures of whole SHPs from 4x or more; upscaled by AI, for
+example), from 100% zoom up and sharpest at 200% (the ground at 400%), and
+the sidebar
+draws its cameos and frame from HD pictures. gamemd has nothing like it. A
+pack can also lay the map's ground from seamless materials, zoomed out too
+([Ground materials](#ground-materials)). It is on by default in this fork.
 Without an active pack the game uses the original art, including the
 [automatic sidebar filtering](#hd-sidebar).
 
-It only touches the battlefield and the sidebar. Health bars, timers,
-messages, tooltips, menus and the cursor keep their original pictures.
+It only touches the battlefield, the sidebar, text (drawn smooth
+everywhere: [Smooth text](#smooth-text)), and the interface strips, the
+cursor, menus and loading screens the pack has pictures for
+([HD interface](#hd-interface)). Timers, messages and tooltips keep their
+original pictures.
 A unit's health bar stays over the unit and follows the camera scale
-continuously. At 200% each original pixel doubles in size. These changes
+continuously. At 200% each original pixel doubles in size unless the pack
+has its pictures. These changes
 affect only presentation. Nothing reaches the simulation, a save, a replay or the
 network, so players in one match can use different settings.
 
@@ -35,6 +41,7 @@ Mods/
         objects/<hash>.png ...
         sidebar/<hash>.png ...
         voxels/<hash>.png ...
+        shps/<hash>.png ...
 ```
 
 Any `<name>.png` of a pack may ship as `<name>.webp` instead (a still or
@@ -118,7 +125,126 @@ so the draw moves it to the frame's real palette row (theater colours by
 difference, house colour by brightness along the house ramp). The frame
 draws 1x until then, and from that page afterwards. Frames never move once
 placed; past the four pages they stay 1x. Single-frame captures read the
-pictures on screen at once.
+pictures on screen at once. A frame of an SHP the pack has an SHP picture
+for draws from that picture instead ([SHP pictures](#shp-pictures)).
+
+## SHP pictures
+
+A pack can also draw a whole SHP file from one picture of all its frames:
+`shps/<hash>.png`, the hash being FNV-1a 64 over the SHP file's bytes, so a
+picture only replaces the file it was drawn for, in any type, theater or
+mod that draws that file. While the camera zooms in with HD art on, every
+frame of the SHP draws from the picture's frame (`render::hd_shp`):
+buildings, their animations, bibs and build-ups, infantry, effects, SHP
+projectiles and particles, shadow frames included. The picture's own alpha
+is the outline, at its own resolution. Off, or at 100% or below, the SHP
+draws.
+
+- The format of a declared picture (docs/en/picture-model-art.md
+  "Picture"): an APNG (or animated WebP) of exactly the SHP's frames, frame N
+  for SHP frame N, the SHP's canvas times a whole scale of 2 or more (4 is
+  the usual), whole-canvas frames. A pixel at least half covered sets the
+  frame's drawn rectangle; within it the picture's alpha is drawn as it is.
+- `<hash>.mask.png` beside it, the same size and frames, marks house colour
+  in red (128 or more) and unlit pixels in green, as a declared picture's
+  mask. A frame takes house colour only where its SHP key's palette does
+  (`ShpFrameSource::house`); other keys draw the red pixels as painted.
+- The frame chosen, light, depth, draw state and placement on the canvas
+  stay the SHP's; only the source and its rectangle change. The colours are
+  the picture's own in every theater and palette the file is drawn with.
+- A picture of another frame count or size is logged and not used. An
+  empty picture frame draws the SHP's frame.
+- What reads the SHP frame's own geometry (the z-shape skip table of a body
+  the view's left edge cuts, a `Tiled=` animation's column height) keeps
+  reading the SHP's, so depth and stacking stay those of 100%.
+
+So a `Picture=` the art declares for an SHP (docs/en/picture-model-art.md)
+can move into a pack unchanged, named by its SHP's hash, and then draws
+without changing the art INI that the pre-match check compares: players with
+and without the pack play together. The frames stream onto HD pages of their
+own (512 MiB at most, the least recently drawn page emptied past it) the
+way `Picture=` frames do (`render::picture_stream`); a frame wider or taller
+than an HD page holds draws its SHP frame. A frame of an SHP with a picture
+never takes a place on the twin pages above. One reader thread opens each
+picture the first time its SHP is drawn zoomed in; captures read them at
+once. Not in the browser build.
+
+## Smooth lines
+
+While the camera zooms in with HD art on, the lines and points the game
+draws in code instead of from pictures (lasers, electric bolts, radiation
+beams, line trails, spotlights, the dotted radius rings and their rays, and
+particle and welding sparks) draw at the zoomed battlefield's resolution
+instead of as whole magnified game pixels (`render::terrain_draw`,
+`surface_lines`; `TerrainDrawRenderer::set_smooth_surface_lines`). Each
+pixel the original's line walk stores keeps its colour operation, light
+and order; only where it lands changes: a line store covers the ideal line
+one game pixel thick (measured across its major axis) through the centres
+of the line's end pixels, over its own pixel's column (or row), and lands
+in proportion to the share of each target pixel it covers, mixed in the
+5/6/5 words. Where it reaches into the game pixel above or below (beside),
+that pixel's depth decides. The columns of one line meet without overlap,
+so the line is as thick and as bright as the original's. The original's own
+antialiased lines (the radius rings and rays) store once a step at full
+strength, at the step's pixel nearer the line, instead of splitting it
+between two; a spark
+covers a disc of one game pixel's area. Opaque dashes, ellipses and the sonic and magnetic waves keep their
+game pixels. Off, or at 100% or below, every store fills its pixel's block
+as before. Not on the WebGL2 fallback.
+
+## Smooth text
+
+With HD art on, interface and battlefield text draws smooth at the
+window's pixels instead of as whole magnified GAME.FNT pixels
+(`render::text_engine`, `TextEngine::set_smooth`, switched each frame by
+`BitFont::begin_frame`). Layout does not change: text measures, wraps,
+squeezes and aligns by GAME.FNT as ever, and each GAME.FNT letter draws as
+its character in the bundled fonts (Noto Sans, fitted to GAME.FNT's size
+and width in `text_engine::fonts`; Noto Sans CJK for hanzi), centred in the
+GAME.FNT letter's advance and narrowed to it where wider. Letters GAME.FNT
+lacks already came from the bundled fonts and draw smooth the same way;
+one no bundled font has keeps GAME.FNT's pixel squares, smoothed at the
+window's pixels, as does a letter whose bundled font has not been read yet
+(a browser's or an installer's build fetch theirs on first use) until it
+comes. Off, or without an HD art pack, every glyph draws in whole native
+pixels as before.
+
+## Smooth shadows
+
+While the camera zooms in with HD art on, the shadows drawn from a 1x
+stencil (SHP shadow frames of buildings, infantry, animations, trees,
+overlays and projectiles without an SHP picture, and the voxel units' and
+aircraft's ground shadows) draw their outline at the window's pixels
+instead of along whole magnified game pixels (`shadow_covers` in
+`sprite_source.wgsl`, `voxel_byte` in `sprite_voxel_shader.wgsl`; the world
+camera's flag 2, `BatchRenderer::update_match_camera`). The outline is the
+one marching squares draws between the stencil pixels' centres: edges cross
+midway between a lit and an unlit pixel and join straight, so a staircase
+of whole pixels becomes its diagonal, and a solid shadow keeps about the
+same area (a lone pixel draws as a diamond half its size, a checkerboard
+dither closes to three quarters). Each covered window pixel darkens as the
+original's shadow pixel does (halved, counted, or blended), so shadows only
+change shape, never depth. A shadow from a picture (SHP pictures, `Model=`)
+draws through its page's index plane the same way. A shadow drawn in pieces
+(walls, a bridge's cells) is smoothed piece by piece. Off, or at 100% or
+below, shadows draw as before.
+
+## Smooth shroud
+
+While the camera zooms in with HD art on, the shroud and fog darken the
+battlefield at the window's pixels: every world blitter reads the tactical
+A plane (the shroud and fog brightness each game pixel takes,
+`render::shroud_buffer`) interpolated between its pixels' centres at its
+own target pixel (`tactical_a_at` in `tactical_a.wgsl`, the A source's flag
+2, `ShroudBuffer::set_smooth_a`), so the edge of the black and the fog fades
+smoothly instead of in steps of whole game pixels; past the plane's edge a
+pixel reads the edge's own A. The plane itself and what it is made of
+(SHROUD.SHP, FOG.SHP, the glows) are the original's. What tests A rather
+than darkening by it (surface lines and points, and the strokes gated on a
+zero or nonzero A, `tactical_a_pixel`) still reads its own game pixel's A.
+A scrolled ground kept from the last frame redraws its old edge's game
+pixels too, which read the plane's edge then. Off, or at 100% or below,
+each target pixel reads its game pixel's A as before.
 
 ## HD voxels
 
@@ -136,7 +262,8 @@ zero on an HD page always means a transparent pixel. After upload the
 CPU keeps four coverage bits per native pixel, packed two pixels per
 byte, to mask shadows again. Stable poses drawn before zooming in get
 the same detail as later ones. A page too wide for the device uses its
-native image.
+native image. Zoomed in, shadows draw smooth
+([Smooth shadows](#smooth-shadows)).
 
 ## Voxel pictures
 
@@ -172,6 +299,11 @@ place of the voxel pictures. Off, or zoomed out below 100%, the voxels draw.
 - The draw blends the 4x picture and a 2x copy of it, so the zooms just above
   100% stay sharp.
 
+A building's voxel gun (`TurretAnimIsVoxel=`) draws from one too: the
+picture of its turret and barrel, or of its barrel alone when `TurretAnim=`
+names no `TUR` (the Sentry Gun's `LASER`), centred on the gun's draw point;
+a recoiling turret keeps its voxels.
+
 It draws multi-frame HVA animations too. For a vehicle on a slope the game
 makes a tilted picture itself (`render::hd_tilt`), off the render thread, so a
 pack needs none: the voxel model, tilted, says which point of the vehicle each
@@ -182,7 +314,8 @@ comes there in that heading. The nearest one ready, the level picture
 included, leans the rest of the way to the ground. A tunnelling vehicle and a
 pitched rocket keep their voxels, and so does every vehicle until all its
 pictures are read, off the render thread: a turret picture without the body's,
-or the reverse, is not drawn. A vehicle
+or the reverse, is not drawn. An aircraft banking in a turn, or
+flying pitched (`PitchAngle=`), draws its level picture for its heading. A vehicle
 whose turret picks between models (an IFV) takes the picture of the one it
 shows. One with both a `TurretOffset=` and a separate barrel (a Flak Track)
 draws its combined turret-and-barrel picture at the offset turret pivot
@@ -211,18 +344,21 @@ for, with the file name it looked for. Not in the browser build.
 ## HD terrain
 
 `render::hd_terrain` does for the ground what the HD art does for
-buildings. With a pack, the tile atlas and the overlay atlas each make a
-copy of their page at twice the resolution in the same layout
-(`hd_terrain::RgbaTwin`) the first frame HD art draws: every picture
-doubled at first, then the pack's picture where it has one, with the 1x
-picture's coverage. While HD art draws, the tile and overlay draws read that
+buildings. With a pack that has art for any of their pictures, the tile,
+overlay and high-bridge atlases each make a
+copy of their page at four times the resolution in the same layout, with
+its 2x and 1x levels (`hd_terrain::RgbaTwin`), the first frame HD art
+draws: empty at first, the pack readers compose each picture (the pack's
+picture where it has one, else the 1x one scaled up) with the 1x picture's
+coverage, and the page swaps to the copy once every picture is on it. While
+HD art draws, the tile and overlay draws read that
 copy in place of their page; cell lighting, shadows and Z stay the draw's
 own. A copy past the GPU's texture limit is left out, and its page stays 1x.
 A ground tile keeps its 1x outline at every zoom: the copy gives only the
 colour, so tiles that meet at a corner leave no hole between them.
 
-The pictures are in the pack's `terrain` folder: `<hash>.png`, exactly 2x
-the tile's rectangle, the hash being FNV-1a 64 over the tile's width and
+The pictures are in the pack's `terrain` folder: `<hash>.png`, exactly 4x
+the tile's rectangle (or 2x, read 2x2 a texel), the hash being FNV-1a 64 over the tile's width and
 height (u16 little-endian) and the RGBA the engine colours it with.
 `VERA20K_HD_DUMP_TERRAIN=<folder>` makes a map load
 write every tile of its theater the pack lacks as `<hash>.rgba` (u16 width,
@@ -234,13 +370,87 @@ place on the copy as they come back.
 
 The overlay atlas's pictures take part the same way: smudges (craters,
 scorch marks), ore, gems, walls, fences, rocks and the other overlays, and
-trees and the other terrain objects (shadows stay native). Their pictures
-share the pack folder and the hash. In the dump, every overlay frame and
+trees and the other terrain objects (their shadows keep their native
+stencils, drawn smooth: [Smooth shadows](#smooth-shadows)). Their pictures
+share the pack folder and the hash. Unlike a tile's, their outline is the
+picture's own alpha (`hd_art::TwinShape::Art`), so it can be finer than the
+1x picture's whole pixels and reach a little past them: a texel over an
+empty 1x pixel takes the light of its nearest covered neighbour
+(`sprite_source.wgsl`, `source_index`). Keep a picture's outline within one
+game pixel of the 1x one. In the dump, every overlay frame and
 every TerrainType of the theater is written as `<hash>.srgba`; pad those
 with each sprite's own edge colours instead of the tile lattice. Beside them,
 `manifest.tsv` names where each comes from: its hash, SHP file, frame,
 palette file, category (`overlay`, `terrain`, `rubble` or `smudge`) and
 theater, one line per hash, added to by every theater dumped.
+
+High bridges take part the same way from their own atlas
+(`render::bridge_atlas`): each body frame is a picture of its stored
+rectangle, as an overlay frame's, with its own outline, and is dumped as
+`<hash>.srgba` too. Their shadows keep their native stencils, drawn
+smooth.
+
+## HD interface
+
+The interface strips drawn over the battlefield (the health bar pips and
+their border, the passenger and ammo pips, the placement grid, the repair
+wrench, insignia, digital displays and the other SHPs
+`render::selection_overlay` loads, and the battlefield's beacons,
+pbeacon.shp, whose house pixels take each owner's ramp only where a
+`<hash>.mask.png` marks them; without one every owner's beacon is the
+picture's own colours) can take the pack's pictures; a strip a mod's own picture draws keeps it. The radar's beacons
+keep their pixels, as the radar keeps its objects' (`[VERA] HdRadar=` draws
+them as blocks), and so does the Phobos placement preview. A strip's picture is `interface/<hash>.png` in the pack,
+the hash being FNV-1a 64 over the bytes of its SHP, so it stands for that
+file alone. It is read as the picture beside an interface file is
+([picture-model-art.md](picture-model-art.md), "Interface art"), on the
+SHP's own canvas whatever `PictureSize=` says: the SHP's frame count, each
+frame its canvas times one whole scale; `<hash>.mask.png` beside it marks
+its house pixels as a picture's mask does. While HD art is
+on the strip draws the picture, at any zoom; off, its own frames, switched
+frame by frame (`hd_switch::interface`). `VERA20K_HD_DUMP_INTERFACE=<folder>`
+writes each strip's SHP the pack lacks there as `<hash>.shp`.
+
+The battlefield's cursors take the pack's picture of mouse.sha the same
+way (`interface/<hash>.png`, mouse.sha's frame count), switched with the HD
+art frame by frame; the window system's cursor images follow
+(`SoftwareCursor::art_id`). Cursors drawn from a mod's own mouse.png keep
+it. The menus' arrow, the RA2 shell cursor and the Ares cursor list keep
+their own pictures. The pack's cursors are built whenever the pack has
+them, so switching needs no reload; each frame is its own texture.
+
+The menus, dialogs and loading screens (every page `render::chrome_atlas`
+packs) draw at the window's pixels, their pieces stretched 1.33x (1280x800)
+to 2.7x (4K). A page whose pieces the pack's `shell` folder has pictures
+for gets a twin at 2x in the same layout (`BatchTexture::hd`): each piece
+the pack's `shell/<hash>.png`, 4x or 2x the piece, the hash being
+FNV-1a 64 over the piece's width and height (u16 little-endian) and its
+RGBA as the page holds it, as [HD terrain](#hd-terrain)'s tiles; its
+outline the picture's own alpha; pieces without one are scaled up. The
+picture is composed at 4x and averaged to 2x: a 4x twin of the 1024x4096
+main-menu page would hold 256 MB and pass the GPU's 16384 px on the
+skirmish page. While HD art is on every draw of the page binds the twin
+(`BatchTexture::shown_binding`), sampled linearly between its levels as the
+battlefield's twins are; VERA's smooth online menus then draw the twin
+unsmoothed. A page with no picture in the pack, a twin past the GPU's
+textures, and the WebGL2 fallback keep the 1x page. The twin's level is
+sampled trilinearly, so a piece without a picture on a page with a twin
+draws softer than the original's nearest pixels. Beside a clear texel, a
+pixel the filter covers at half or more of its texels' largest alpha draws
+at that alpha, else not at all; with no clear texel near, the filtered
+alpha draws as it is (`sprite_source.wgsl` `chrome_hd_color`). An opaque
+piece's 1-pixel lines stay whole, and a client's translucent PNG keeps its
+alpha as on the 1x page. Each piece's edge texels repeat 2 texels into the
+gap toward the next piece, except at the twin's own edge
+(`chrome_atlas::with_edge_gutter`), so a stretched piece (a colour swatch
+from one white pixel) keeps its own edge and corners as the 1x page's
+nearest pixels do. A twin is
+built whenever the pack has pictures for its page, whatever the switch,
+so switching needs no reload: about 80 MB for the main-menu page and
+160 MB for the skirmish page, which the in-match menus keep.
+`VERA20K_HD_DUMP_SHELL=<folder>` writes each piece the pack lacks as
+`<hash>.srgba` (u16 width, u16 height, RGBA). Text, the menus' movies and
+their backgrounds drawn from other textures are not pages of this kind.
 
 ## Ground materials
 

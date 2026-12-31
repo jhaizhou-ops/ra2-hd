@@ -132,6 +132,10 @@ pub struct CenteredShapeStrip {
     /// `SHPStruct::Height`.
     shape_h: u32,
     frames: Vec<CenteredShapeFrame>,
+    /// VERA's HD art: the strip of the art pack's picture for the file
+    /// (`interface_picture::find_in_pack`), drawn in this one's place while
+    /// HD art is on ([`Self::shown`]).
+    hd: Option<Box<CenteredShapeStrip>>,
 }
 
 struct CenteredShapeFrame {
@@ -145,28 +149,45 @@ struct CenteredShapeFrame {
 }
 
 impl CenteredShapeStrip {
+    /// The strip this frame draws: its HD art pack picture's while HD art is
+    /// on (`hd_switch::interface`), else its own. Both have the file's
+    /// canvas and frame count.
+    fn shown(&self) -> &Self {
+        match &self.hd {
+            Some(hd) if crate::render::hd_switch::interface() => hd,
+            _ => self,
+        }
+    }
+
+    /// Draw `hd`, the strip of the HD art pack's picture of this one's SHP,
+    /// in its place while HD art is on.
+    pub(crate) fn set_hd(&mut self, hd: Option<Self>) {
+        self.hd = hd.map(Box::new);
+    }
+
     pub fn is_native_sheet(&self) -> bool {
-        self.native_sheet
+        self.shown().native_sheet
     }
 
     pub fn texture(&self) -> &BatchTexture {
-        &self.texture
+        &self.shown().texture
     }
 
     /// Number of frames the source SHP carries.
     pub fn frame_count(&self) -> usize {
-        self.frames.len()
+        self.shown().frames.len()
     }
 
     /// `frame` drawn centered on `point`; `None` for a frame the file lacks
     /// or one without pixels.
     pub fn instance(&self, frame: usize, point: (f32, f32), depth: f32) -> Option<SpriteInstance> {
-        let f = self.frames.get(frame).filter(|f| f.w > 0 && f.h > 0)?;
+        let strip = self.shown();
+        let f = strip.frames.get(frame).filter(|f| f.w > 0 && f.h > 0)?;
         Some(SpriteInstance {
             position: [point.0 + f.offset.0 as f32, point.1 + f.offset.1 as f32],
             size: [f.w as f32, f.h as f32],
-            uv_origin: [f.x as f32 / self.atlas_w, 0.0],
-            uv_size: [f.w as f32 / self.atlas_w, f.h as f32 / self.atlas_h],
+            uv_origin: [f.x as f32 / strip.atlas_w, 0.0],
+            uv_size: [f.w as f32 / strip.atlas_w, f.h as f32 / strip.atlas_h],
             depth,
             tint: [1.0, 1.0, 1.0],
             alpha: 1.0,
@@ -184,15 +205,16 @@ impl CenteredShapeStrip {
         point: (f32, f32),
         depth: f32,
     ) -> Option<SpriteInstance> {
-        let f = self.frames.get(frame).filter(|f| f.w > 0 && f.h > 0)?;
+        let strip = self.shown();
+        let f = strip.frames.get(frame).filter(|f| f.w > 0 && f.h > 0)?;
         Some(SpriteInstance {
             position: [
                 point.0 + f.raw_offset.0 as f32,
                 point.1 + f.raw_offset.1 as f32,
             ],
             size: [f.w as f32, f.h as f32],
-            uv_origin: [f.x as f32 / self.atlas_w, 0.0],
-            uv_size: [f.w as f32 / self.atlas_w, f.h as f32 / self.atlas_h],
+            uv_origin: [f.x as f32 / strip.atlas_w, 0.0],
+            uv_size: [f.w as f32 / strip.atlas_w, f.h as f32 / strip.atlas_h],
             depth,
             tint: [1.0, 1.0, 1.0],
             alpha: 1.0,
@@ -253,16 +275,18 @@ impl CenteredShapeStrip {
     ) -> Option<Self> {
         use crate::render::interface_picture::{ArtShape, find};
         use crate::render::shell_ui_style_assets::{decode_ui_shp, ui_art_candidates};
-        let shp = ui_art_candidates(assets, shp_name).find_map(|asset| {
-            if assets.mod_selected() {
+        let decoded = ui_art_candidates(assets, shp_name).find_map(|asset| {
+            let shp = if assets.mod_selected() {
                 decode_ui_shp(asset.bytes).ok()
             } else {
                 ShpFile::from_bytes(asset.bytes).ok()
-            }
+            };
+            Some((asset.bytes, shp?))
         });
+        let shp = decoded.as_ref().map(|(_, shp)| shp);
         let picture = find(
             shp_name,
-            shp.as_ref().map(ArtShape::of_shp),
+            shp.map(ArtShape::of_shp),
             sizes,
             false,
             |name| {
@@ -272,14 +296,30 @@ impl CenteredShapeStrip {
             },
         )
         .and_then(|found| found.game_frames());
-        let strip = match picture {
+        // A mod's own picture stays: the pack's stands for the SHP's bytes.
+        let from_shp = picture.is_none();
+        let mut strip = match picture {
             Some(frames) => Self::from_picture_on_device(device, queue, batch, &frames, None)?,
             None => {
                 let palette = ui_art_candidates(assets, pal_name)
                     .find_map(|asset| Palette::from_bytes(asset.bytes).ok())?;
-                Self::from_shp_on_device(device, queue, batch, shp.as_ref()?, &palette)?
+                Self::from_shp_on_device(device, queue, batch, shp?, &palette)?
             }
         };
+        // VERA's HD art: the pack's picture of the SHP, for while it is on.
+        strip.hd = decoded
+            .as_ref()
+            .filter(|_| from_shp)
+            .and_then(|(bytes, shp)| {
+                crate::render::interface_picture::find_in_pack(
+                    shp_name,
+                    bytes,
+                    Some(ArtShape::of_shp(shp)),
+                )
+            })
+            .and_then(|found| found.game_frames())
+            .and_then(|frames| Self::from_picture_on_device(device, queue, batch, &frames, None))
+            .map(Box::new);
         log::info!(
             "{shp_name} strip in {pal_name}: {}x{}, {} frames",
             strip.atlas_w,
@@ -375,6 +415,7 @@ impl CenteredShapeStrip {
             shape_w: u32::from(shp.width),
             shape_h: u32::from(shp.height),
             frames,
+            hd: None,
         })
     }
 
@@ -454,6 +495,7 @@ impl CenteredShapeStrip {
             shape_w: canvas_w,
             shape_h: canvas_h,
             frames,
+            hd: None,
         })
     }
 
@@ -1266,6 +1308,72 @@ fn digital_display_palette<'a>(assets: &AssetManager, name: &'a str) -> &'a str 
 mod tests {
     use super::*;
 
+    /// An opaque one-frame RGBA PNG of `size`.
+    fn opaque_picture([width, height]: [u32; 2]) -> crate::render::picture_atlas::GamePictureFrames {
+        let bytes = crate::assets::picture_file::encode_frames(
+            width,
+            height,
+            &[[255u8, 0, 0, 255].repeat((width * height) as usize)],
+        )
+        .unwrap();
+        let picture = crate::render::picture_atlas::PictureBytes {
+            picture: crate::assets::mix_archive::SharedBytes::from(std::sync::Arc::<[u8]>::from(
+                bytes.as_slice(),
+            )),
+            mask: None,
+        };
+        crate::render::picture_atlas::GamePictureFrames::stream(picture, Some([2, 1])).unwrap()
+    }
+
+    /// docs/en/hd-art.md "HD interface": a strip with an HD art pack picture
+    /// draws it while HD art is on and its own frames otherwise, frame by
+    /// frame (`hd_switch::interface`).
+    #[test]
+    #[ignore = "requires GPU; an interface strip's HD picture follows the HD art switch"]
+    fn a_strip_draws_its_pack_picture_while_hd_art_is_on() {
+        let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
+        let batch = BatchRenderer::new_with_device(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let strip = |size| {
+            CenteredShapeStrip::from_picture_on_device(
+                &gpu.device,
+                &gpu.queue,
+                &batch,
+                &opaque_picture(size),
+                None,
+            )
+            .unwrap()
+        };
+        // The switch is the process's: back off however the test ends.
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                crate::render::hd_switch::set_interface(false);
+            }
+        }
+        let _off = Off;
+        let mut own = strip([2, 1]);
+        own.hd = Some(Box::new(strip([8, 4])));
+        let hd = own.hd.as_deref().unwrap();
+        let draws = |on: bool| {
+            crate::render::hd_switch::set_interface(on);
+            let instance = own.instance(0, (10.0, 20.0), 0.0).unwrap();
+            (std::ptr::eq(own.texture(), &hd.texture), instance)
+        };
+        let (on_texture, on_instance) = draws(true);
+        let (off_texture, off_instance) = draws(false);
+        assert!(on_texture && !off_texture);
+        // The same 2x1 game pixels at the same place, from the other page.
+        assert_eq!(on_instance.position, off_instance.position);
+        assert_eq!(on_instance.size, [2.0, 1.0]);
+        assert_eq!(off_instance.size, [2.0, 1.0]);
+        assert_eq!((own.frame_count(), own.width(), own.height()), (1, 2, 1));
+    }
+
+    #[cfg(feature = "phobos")]
     #[test]
     fn a_digital_display_palette_that_does_not_load_draws_in_palette_pal() {
         let root = crate::map::source::test_support::TestDirectory::new("digital-display-palette");

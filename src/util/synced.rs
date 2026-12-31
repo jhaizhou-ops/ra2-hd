@@ -73,11 +73,22 @@ impl Clone for SyncMark {
 }
 
 /// A value the presentation copy takes again only after a write.
-#[derive(Default)]
 pub struct Synced<T> {
     value: T,
     changed: bool,
     mark: SyncMark,
+    revision: u64,
+}
+
+impl<T: Default> Default for Synced<T> {
+    fn default() -> Self {
+        Self {
+            value: T::default(),
+            changed: false,
+            mark: SyncMark::new(),
+            revision: next_id(),
+        }
+    }
 }
 
 impl<T> Synced<T> {
@@ -86,18 +97,35 @@ impl<T> Synced<T> {
             value,
             changed: true,
             mark: SyncMark::new(),
+            revision: next_id(),
         }
+    }
+
+    /// Monotonic revision bumped whenever this container is written or updated
+    /// via [`Self::sync_into`]. Presentation caches dirty-gate on it in O(1).
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 }
 
 impl<T: Clone> Synced<T> {
     /// Bring `mirror`, a presentation copy, up to this value.
     pub fn sync_into(&mut self, mirror: &mut Self) {
+        let _ = self.sync_into_changed(mirror);
+    }
+
+    /// Bring `mirror` up to this value and report whether any data changed.
+    pub fn sync_into_changed(&mut self, mirror: &mut Self) -> bool {
+        let mut updated = false;
         if self.changed || !self.mark.knows(&mirror.mark) {
             mirror.value.clone_from(&self.value);
+            mirror.revision = next_id();
+            updated = true;
         }
         self.changed = false;
         self.mark.synced_to = mirror.mark.id;
+        updated
     }
 }
 
@@ -118,6 +146,7 @@ impl<T> Deref for Synced<T> {
 impl<T> DerefMut for Synced<T> {
     fn deref_mut(&mut self) -> &mut T {
         self.changed = true;
+        self.revision = next_id();
         &mut self.value
     }
 }
@@ -231,7 +260,6 @@ pub type CellIterMut<'a, T, B> =
 
 /// A vector whose presentation copy takes only the chunks of [`CHUNK`]
 /// elements a write touched.
-#[derive(Default)]
 pub struct CellBlocks<T, B> {
     chunks: Vec<B>,
     element: std::marker::PhantomData<T>,
@@ -243,6 +271,31 @@ pub struct CellBlocks<T, B> {
     /// Monotonic write counter bumped on every mutable cell/layout access.
     writes: u64,
     mark: SyncMark,
+    revision: u64,
+}
+
+impl<T, B> Default for CellBlocks<T, B> {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            element: std::marker::PhantomData,
+            len: 0,
+            changed: Vec::new(),
+            reshaped: false,
+            writes: 0,
+            mark: SyncMark::new(),
+            revision: next_id(),
+        }
+    }
+}
+
+impl<T, B> CellBlocks<T, B> {
+    /// Monotonic revision bumped whenever any element/chunk is written or
+    /// updated via [`Self::sync_into`]. Presentation caches dirty-gate on it in O(1).
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 impl<T: Clone, B: CellBlock<T>> CellBlocks<T, B> {
@@ -255,6 +308,7 @@ impl<T: Clone, B: CellBlock<T>> CellBlocks<T, B> {
             reshaped: true,
             writes: 0,
             mark: SyncMark::new(),
+            revision: next_id(),
         }
     }
 
@@ -284,11 +338,13 @@ impl<T: Clone, B: CellBlock<T>> CellBlocks<T, B> {
             self.changed.resize(word + 1, 0);
         }
         self.changed[word] |= 1 << (chunk % 64);
+        self.revision = next_id();
     }
 
     fn note_all(&mut self) {
         self.writes = self.writes.wrapping_add(1);
         self.reshaped = true;
+        self.revision = next_id();
     }
 
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
@@ -360,7 +416,15 @@ impl<T: Clone, B: CellBlock<T>> CellBlocks<T, B> {
     /// chunks written since the last sync into it, or all of it when it is
     /// another copy or the layout changed.
     pub fn sync_into(&mut self, mirror: &mut Self) {
-        self.sync_into_ranges(mirror, |_| {});
+        let _ = self.sync_into_changed(mirror);
+    }
+
+    /// Bring `mirror` up to this vector and report whether any chunk or layout
+    /// changed.
+    pub fn sync_into_changed(&mut self, mirror: &mut Self) -> bool {
+        let mut updated = false;
+        self.sync_into_ranges(mirror, |_| updated = true);
+        updated
     }
 
     /// Like [`Self::sync_into`], invoking `on_range` for each element range
@@ -371,9 +435,11 @@ impl<T: Clone, B: CellBlock<T>> CellBlocks<T, B> {
         mirror: &mut Self,
         mut on_range: impl FnMut(std::ops::Range<usize>),
     ) {
+        let mut updated = false;
         if self.reshaped || !self.mark.knows(&mirror.mark) {
             mirror.chunks.clone_from(&self.chunks);
             mirror.len = self.len;
+            updated = true;
             on_range(0..self.len);
         } else {
             for (word, bits) in self.changed.iter().enumerate() {
@@ -382,15 +448,55 @@ impl<T: Clone, B: CellBlock<T>> CellBlocks<T, B> {
                     let chunk = word * 64 + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     mirror.chunks[chunk].clone_from(&self.chunks[chunk]);
+                    updated = true;
                     let start = chunk * CHUNK;
                     let end = (start + mirror.chunks[chunk].cells().len()).min(self.len);
                     on_range(start..end);
                 }
             }
         }
+        if updated {
+            mirror.revision = next_id();
+        }
         self.changed.iter_mut().for_each(|word| *word = 0);
         self.reshaped = false;
         self.mark.synced_to = mirror.mark.id;
+    }
+}
+
+impl<T: Clone + PartialEq, B: CellBlock<T> + PartialEq> CellBlocks<T, B> {
+    /// Like [`Self::sync_into_changed`], but verifies modified chunks actually
+    /// differ in value before copying into `mirror` or advancing `mirror.revision()`.
+    /// Ideal when a simulation pass temporarily mutates and restores identical
+    /// values every tick (e.g. `OwnerVisibility::clear_frame_sight`).
+    pub fn sync_into_changed_eq(&mut self, mirror: &mut Self) -> bool {
+        let mut updated = false;
+        if self.reshaped || !self.mark.knows(&mirror.mark) {
+            if mirror.len != self.len || mirror.chunks != self.chunks {
+                mirror.chunks.clone_from(&self.chunks);
+                mirror.len = self.len;
+                updated = true;
+            }
+        } else {
+            for (word, bits) in self.changed.iter().enumerate() {
+                let mut bits = *bits;
+                while bits != 0 {
+                    let chunk = word * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if mirror.chunks[chunk] != self.chunks[chunk] {
+                        mirror.chunks[chunk].clone_from(&self.chunks[chunk]);
+                        updated = true;
+                    }
+                }
+            }
+        }
+        if updated {
+            mirror.revision = next_id();
+        }
+        self.changed.iter_mut().for_each(|word| *word = 0);
+        self.reshaped = false;
+        self.mark.synced_to = mirror.mark.id;
+        updated
     }
 }
 
@@ -598,5 +704,36 @@ mod tests {
         live.push(4);
         live.sync_into(&mut copy);
         assert_eq!(*copy, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn revisions_stay_stable_on_noop_sync_and_bump_on_changes() {
+        let mut live_v: ChunkedVec<u32> = (0..(CHUNK as u32 * 2)).collect();
+        let mut mirror_v = ChunkedVec::new();
+        assert!(live_v.sync_into_changed(&mut mirror_v));
+        let rev0 = mirror_v.revision();
+        assert!(!live_v.sync_into_changed(&mut mirror_v));
+        assert_eq!(mirror_v.revision(), rev0);
+        live_v[CHUNK + 3] = 77;
+        assert!(live_v.sync_into_changed(&mut mirror_v));
+        let rev1 = mirror_v.revision();
+        assert_ne!(rev1, rev0);
+        // Writing the exact same value back must not bump mirror revision under sync_into_changed_eq.
+        live_v[CHUNK + 3] = 77;
+        assert!(!live_v.sync_into_changed_eq(&mut mirror_v));
+        assert_eq!(mirror_v.revision(), rev1);
+        live_v[CHUNK + 3] = 88;
+        assert!(live_v.sync_into_changed_eq(&mut mirror_v));
+        assert_ne!(mirror_v.revision(), rev1);
+
+        let mut live_s = Synced::new(42u32);
+        let mut mirror_s = Synced::new(0u32);
+        assert!(live_s.sync_into_changed(&mut mirror_s));
+        let srev0 = mirror_s.revision();
+        assert!(!live_s.sync_into_changed(&mut mirror_s));
+        assert_eq!(mirror_s.revision(), srev0);
+        *live_s = 99;
+        assert!(live_s.sync_into_changed(&mut mirror_s));
+        assert_ne!(mirror_s.revision(), srev0);
     }
 }

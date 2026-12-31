@@ -150,6 +150,8 @@ impl MixData {
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     fn from_mapped(map: memmap2::Mmap) -> Self {
         let bytes = Arc::new(map);
+        #[cfg(target_env = "ohos")]
+        mapped_pages::track(&bytes);
         let len = bytes.len();
         Self {
             bytes: MixBytes::Mapped(bytes),
@@ -185,6 +187,38 @@ impl MixData {
 
     fn len(&self) -> usize {
         self.len
+    }
+}
+
+/// The files mapped now, so the pages read from them can be dropped again.
+/// HarmonyOS counts them against the app, though they are clean: a loaded
+/// match held 350 MiB of them, most read once while loading.
+#[cfg(target_env = "ohos")]
+pub mod mapped_pages {
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+    static MAPS: Mutex<Vec<Weak<memmap2::Mmap>>> = Mutex::new(Vec::new());
+
+    pub(super) fn track(map: &Arc<memmap2::Mmap>) {
+        let mut maps = MAPS.lock().unwrap_or_else(PoisonError::into_inner);
+        maps.retain(|map| map.strong_count() > 0);
+        maps.push(Arc::downgrade(map));
+    }
+
+    /// Drop every mapped file's pages from the process. A later read brings
+    /// its page back, from the system's file cache or the disk.
+    pub fn release() {
+        let maps = MAPS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        for map in maps.iter().filter_map(Weak::upgrade) {
+            release_map(&map);
+        }
+    }
+
+    fn release_map(map: &memmap2::Mmap) {
+        // SAFETY: `DontNeed` loses what was written to private memory; these
+        // are read-only maps of files, whose pages read the same again, also
+        // for a reader on another thread meanwhile.
+        let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
     }
 }
 
@@ -229,6 +263,7 @@ impl SharedBytes {
     }
 }
 
+// The browser build's (and its host tests').
 #[cfg(not(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
     target_os = "wasi"
@@ -248,7 +283,6 @@ impl SharedBytes {
     }
 }
 
-// The browser build's (and its host tests').
 #[cfg(any(
     all(any(test, feature = "test-support"), feature = "wasm"),
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")

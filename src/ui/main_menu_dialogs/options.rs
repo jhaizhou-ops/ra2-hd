@@ -68,11 +68,12 @@ pub const HAS_HD_MAP_PREVIEWS: bool = !BROWSER;
 pub const HAS_CHECK_FOR_UPDATES: bool = !BROWSER;
 /// The column's Mods button, which opens VERA's Mods page
 /// (`ui::mods_shell`). The browser build has no Mods folder.
-pub const HAS_MODS: bool = !BROWSER;
+pub const HAS_MODS: bool = !BROWSER && !cfg!(target_env = "ohos");
 /// The Esc menu's Set Window Size button. A browser tab's canvas takes its size
 /// from the page and an Android window fills the screen, so those builds have
 /// none.
-pub const HAS_SET_WINDOW_SIZE: bool = !BROWSER && !cfg!(target_os = "android");
+pub const HAS_SET_WINDOW_SIZE: bool =
+    !BROWSER && !cfg!(any(target_os = "android", target_env = "ohos"));
 
 /// The `[VERA] Ares=` list's rows, top to bottom; the first is the default.
 pub fn ares_choices() -> Vec<crate::util::ares_launch::AresSetting> {
@@ -1278,15 +1279,15 @@ pub enum LauncherCheckboxId {
     /// The player's damaged buildings are sent the Repair order by themselves.
     AutoRepair,
     /// Android applies the saved edition when the player next starts the app.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     Ra2Mode,
     /// The wheel changes battle view distance.
     MouseWheelZoom,
     /// Scrolling over a mobile unit cameo queues or cancels builds.
     ScrollWheelQueue,
-    /// Android's battles play with touch buttons in place of the sidebar and
-    /// the command bar, from the next battle (`[VERA] TouchControls=`).
-    #[cfg(target_os = "android")]
+    /// Android's and iOS's battles play with touch buttons in place of the
+    /// sidebar and the command bar, from the next battle (`[VERA] TouchControls=`).
+    #[cfg(native_hud)]
     TouchControls,
     #[cfg(target_os = "android")]
     TouchCameraStick,
@@ -1301,7 +1302,9 @@ pub enum LauncherCheckboxId {
     MinimapBeacons,
     /// The pointer stays inside the game window.
     LockCursor,
-    /// The window, taskbar and Dock show VERA's artwork instead of the red star.
+    /// The saved `[VERA] VeraIcon=` choice. No page shows it: the game shows
+    /// its own icon only (`app::window_icon`).
+    #[allow(dead_code, reason = "kept so VERA.INI keeps the key; no page shows the box")]
     VeraIcon,
     /// A sidebar drawn at a whole multiple draws its radar at that multiple.
     HdRadar,
@@ -1554,7 +1557,7 @@ pub const ROWS: &[Row] = {
             "BuildingProductionQueue"
         ),
         row!(Gameplay, Checkbox(AutoRepair), "AutoRepair"),
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         row!(Gameplay, Checkbox(Ra2Mode), "Ra2Mode"),
         row!(Gameplay, List(Ares), "AresSetting"),
         row!(Gameplay, List(Kratos), "KratosSetting"),
@@ -1653,7 +1656,7 @@ pub const ROWS: &[Row] = {
         row!(Controls, Slider(WheelZoomStep), "WheelZoomStep"),
         row!(Controls, Slider(WheelZoomSmoothness), "WheelZoomSmoothness"),
         row!(Controls, Checkbox(ScrollWheelQueue), "ScrollWheelQueue"),
-        #[cfg(target_os = "android")]
+        #[cfg(native_hud)]
         row!(Controls, Checkbox(TouchControls), "TouchControls"),
         #[cfg(target_os = "android")]
         row!(Controls, Checkbox(TouchCameraStick), "TouchCameraStick"),
@@ -1679,7 +1682,7 @@ pub const ROWS: &[Row] = {
         row!(General, Checkbox(SmoothOnlineMenus), "SmoothOnlineMenus"),
         row!(General, Checkbox(WideMainMenu), "WideMainMenu"),
         row!(General, Checkbox(HdMapPreviews), "HdMapPreviews"),
-        row!(General, Checkbox(VeraIcon), "VeraIcon"),
+        // No VeraIcon row: Red Alert 2 HD shows its own icon only (app::window_icon).
         row!(General, Checkbox(SkipIntro), "SkipIntro"),
         row!(General, Checkbox(ShowStringKeys), "ShowStringKeys"),
         // The features that change how the game plays, under their master
@@ -1947,8 +1950,10 @@ impl Default for LauncherOptionsValues {
             C::CommanderFeedback,
             C::BuildPerimeter,
             C::DistanceSound,
-            #[cfg(target_os = "android")]
+            #[cfg(native_hud)]
             C::TouchControls,
+            #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+            C::WideMainMenu,
             #[cfg(target_os = "android")]
             C::TouchCameraStick,
             #[cfg(target_os = "android")]
@@ -2987,7 +2992,9 @@ mod tests {
             - 1
             - 4
             - 2 * usize::from(!HAS_VSYNC)
-            - usize::from(!HAS_HD_MAP_PREVIEWS);
+            - usize::from(!HAS_HD_MAP_PREVIEWS)
+            // VeraIcon has no row: the game shows its own icon only.
+            - 1;
         assert_eq!(count(|s| matches!(s, Setting::Checkbox(_))), boxes);
         assert!(!placed.contains(&Setting::Checkbox(LauncherCheckboxId::AutomationAllowed)));
         assert!(

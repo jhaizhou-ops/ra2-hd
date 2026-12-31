@@ -457,11 +457,13 @@ impl SidebarProjectionState {
             return;
         };
         self.view_basis = None;
-        self.model
+        let changed = self
+            .model
             .apply_cameo_draw_state(&mut view, sim, frame, rules, owner, armed_building);
         self.current_view = Some(view);
-        // Committed frames only; the world revision moves with them anyway.
-        self.view_revision = self.view_revision.wrapping_add(1);
+        if changed {
+            self.view_revision = self.view_revision.wrapping_add(1);
+        }
     }
 
     /// No local player's sidebar at all (no owner, world or frame to show):
@@ -853,7 +855,7 @@ impl SidebarModel {
         rules: &crate::rules::ruleset::RuleSet,
         owner: InternedId,
         armed_building: Option<InternedId>,
-    ) {
+    ) -> bool {
         let linked: Vec<BuildTypeId> = self
             .factory_links
             .keys()
@@ -940,7 +942,19 @@ impl SidebarModel {
             rules.general.per_factory_queues
                 && statuses.iter().any(|status| status.type_id == type_id)
         };
+        let mut changed = false;
         for item in &mut view.items {
+            let prev = (
+                item.enabled,
+                item.at_build_limit,
+                item.progress.to_bits(),
+                item.is_ready,
+                item.is_building_this_type,
+                item.is_held_this_type,
+                item.is_on_hold,
+                item.is_armed,
+                item.super_weapon_display,
+            );
             if item.is_superweapon {
                 if let Some(sw) = supers.as_ref().and_then(|views| {
                     views.iter().find(|sw| {
@@ -958,51 +972,63 @@ impl SidebarModel {
                     item.is_building_this_type = !sw.is_ready && sw.is_online && sw.progress > 0.0;
                     item.super_weapon_display = Some(sw.display);
                 }
-                continue;
-            }
-            let (Some(type_id), Some(object)) = (
+            } else if let (Some(type_id), Some(object)) = (
                 sim.interner().get(&item.type_id),
                 rules.object_in_category(item.queue_category.object_category(), &item.type_id),
-            ) else {
-                continue;
-            };
-            let type_id = item.queue_category.build_type(type_id);
-            let tab = crate::ui::sidebar::SidebarTab::for_category(
-                crate::sim::production::category_for_object(object),
-            );
-            crate::ui::sidebar::draw_object_cameo(
-                item,
-                &crate::ui::sidebar::ObjectCameoDrawInputs {
-                    linked: linked.contains(&type_id) || per_factory_linked(type_id),
-                    request: pending
-                        .iter()
-                        .find_map(|(id, state)| (*id == type_id).then_some(*state)),
-                    // `production::cameo_draw_state`, captured with the frame.
-                    draw: frame.scene.ui.cameo_draw_state(type_id),
-                    strip_blocks: object.category
-                        == crate::rules::object_type::ObjectCategory::Building
-                        && busy[tab.strip_index()],
-                    status: statuses
-                        .iter()
-                        .find(|status| status.type_id == type_id)
-                        .copied(),
-                    armed: type_id.category == crate::rules::object_type::ObjectCategory::Building
-                        && armed_building == Some(type_id.id),
-                    primary_holds_type: if rules.general.per_factory_queues {
-                        statuses.iter().any(|status| status.type_id == type_id)
-                    } else {
-                        sim.production()
-                            .factories()
-                            .view(
-                                owner,
-                                crate::sim::production::primary_factory_category(object),
-                            )
-                            .and_then(|factory| factory.object)
-                            .is_some_and(|held| held.type_id == type_id.id)
+            ) {
+                let type_id = item.queue_category.build_type(type_id);
+                let tab = crate::ui::sidebar::SidebarTab::for_category(
+                    crate::sim::production::category_for_object(object),
+                );
+                crate::ui::sidebar::draw_object_cameo(
+                    item,
+                    &crate::ui::sidebar::ObjectCameoDrawInputs {
+                        linked: linked.contains(&type_id) || per_factory_linked(type_id),
+                        request: pending
+                            .iter()
+                            .find_map(|(id, state)| (*id == type_id).then_some(*state)),
+                        // `production::cameo_draw_state`, captured with the frame.
+                        draw: frame.scene.ui.cameo_draw_state(type_id),
+                        strip_blocks: object.category
+                            == crate::rules::object_type::ObjectCategory::Building
+                            && busy[tab.strip_index()],
+                        status: statuses
+                            .iter()
+                            .find(|status| status.type_id == type_id)
+                            .copied(),
+                        armed: type_id.category == crate::rules::object_type::ObjectCategory::Building
+                            && armed_building == Some(type_id.id),
+                        primary_holds_type: if rules.general.per_factory_queues {
+                            statuses.iter().any(|status| status.type_id == type_id)
+                        } else {
+                            sim.production()
+                                .factories()
+                                .view(
+                                    owner,
+                                    crate::sim::production::primary_factory_category(object),
+                                )
+                                .and_then(|factory| factory.object)
+                                .is_some_and(|held| held.type_id == type_id.id)
+                        },
                     },
-                },
+                );
+            }
+            let next = (
+                item.enabled,
+                item.at_build_limit,
+                item.progress.to_bits(),
+                item.is_ready,
+                item.is_building_this_type,
+                item.is_held_this_type,
+                item.is_on_hold,
+                item.is_armed,
+                item.super_weapon_display,
             );
+            if next != prev {
+                changed = true;
+            }
         }
+        changed
     }
 
     /// Validate foreign handles against the one Factory registry and retained

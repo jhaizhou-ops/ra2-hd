@@ -107,7 +107,7 @@ impl App {
                 .min(deadline);
             event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
         } else {
-            event_loop.exit();
+            crate::app::headless::quit(event_loop);
         }
         true
     }

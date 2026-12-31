@@ -756,6 +756,21 @@ pub struct BatchTexture {
     /// bring their own outline (`hd_terrain::RgbaTwin::own_cover`), so that
     /// `source_indices` no longer says which pixels a sprite covers.
     pub own_cover: bool,
+    /// VERA's HD art (`docs/en/hd-art.md`, "HD interface"): a menu page's
+    /// 2x twin's binding, drawn in `bind_group`'s place while HD art is on
+    /// ([`Self::shown_binding`]); `None` for every other page.
+    pub hd: Option<wgpu::BindGroup>,
+}
+
+impl BatchTexture {
+    /// The binding draws read: the HD twin's while HD art is on
+    /// (`hd_switch::interface`), else the page's own.
+    pub fn shown_binding(&self) -> &wgpu::BindGroup {
+        match &self.hd {
+            Some(hd) if crate::render::hd_switch::interface() => hd,
+            _ => &self.bind_group,
+        }
+    }
 }
 
 /// A reusable GPU instance buffer entry. Tracks the wgpu buffer and its current
@@ -858,6 +873,8 @@ pub struct InstanceBufferPool {
     belt: Option<wgpu::util::StagingBelt>,
     /// The pieces of the last stroke stream uploaded, kept for its allocation.
     stroke_pieces: Vec<StrokePiece>,
+    /// Whether the active `record_uploads` pass recorded at least one staging-belt copy.
+    recorded_any: bool,
 }
 
 /// Minimum buffer capacity in bytes, 64 sprite instances' worth (7.5 KiB).
@@ -1011,7 +1028,9 @@ impl RecordedUploads<'_> {
 
 impl Drop for RecordedUploads<'_> {
     fn drop(&mut self) {
-        if let Some(belt) = self.pool.belt.as_mut() {
+        if self.pool.recorded_any
+            && let Some(belt) = self.pool.belt.as_mut()
+        {
             belt.finish_and_recall_on_submit(self.encoder);
         }
     }
@@ -1031,6 +1050,7 @@ impl InstanceBufferPool {
             counts: HashMap::new(),
             belt: None,
             stroke_pieces: Vec::new(),
+            recorded_any: false,
         }
     }
 
@@ -1045,6 +1065,7 @@ impl InstanceBufferPool {
         device: &'a wgpu::Device,
         encoder: &'a mut wgpu::CommandEncoder,
     ) -> RecordedUploads<'a> {
+        self.recorded_any = false;
         // Runtime-named streams are present only while uploaded this frame.
         for (key, count) in &mut self.counts {
             if matches!(key, PoolKey::Named(_)) {
@@ -1219,6 +1240,7 @@ impl InstanceBufferPool {
                 if let Ok(mut view) = slice.get_mapped_range_mut() {
                     view.copy_from_slice(bytes);
                 }
+                self.recorded_any = true;
             }
         }
     }
@@ -1437,7 +1459,14 @@ pub struct BatchRenderer {
     /// [`Self::create_twin_binding`]'s mark of pictures with their own
     /// outline: a clear house layer of 2x1 texels.
     own_cover_house: wgpu::TextureView,
+    /// Its mark of pictures and shadows with their own outline: 2x2 texels.
+    own_shadows_house: wgpu::TextureView,
     default_source_ramps: wgpu::TextureView,
+    /// VERA's HD art (`docs/en/hd-art.md`, "HD interface"): what a menu
+    /// page's twin binds at binding 4 in place of a house layer, a 1x2
+    /// placeholder that tells the shader the page keeps its pixels' alpha
+    /// (`sprite_source.wgsl` `source_chrome_hd`).
+    chrome_source_house: wgpu::TextureView,
     /// VERA-only, experimental (`docs/en/picture-model-art.md`): the house ramps
     /// every RGBA HD page binds at binding 5 (`picture_atlas::RAMP_STRIP`),
     /// written by the sprite atlas when it adds pictures
@@ -1505,6 +1534,26 @@ pub struct BatchRenderer {
     neutral_smooth_light: crate::render::smooth_lightmap::NeutralSmoothLight,
     /// The colour format every pipeline here draws into.
     surface_format: wgpu::TextureFormat,
+    /// Persistent scratch vertex buffer for shell/menu passes (avoids 15-30
+    /// per-frame `create_buffer_init` Vulkan alloc/free cycles).
+    shell_scratch: std::cell::RefCell<ShellScratchBuffer>,
+    /// Cached `[world, neutral]` frame-world camera bind groups for health bars
+    /// (avoids 60 Hz `create_buffer_init` + 2x `create_bind_group` in battle).
+    frame_world_cameras: std::cell::RefCell<Option<CachedFrameWorldCameras>>,
+}
+
+#[derive(Default)]
+struct ShellScratchBuffer {
+    buffer: Option<wgpu::Buffer>,
+    capacity: usize,
+    uploaded: Vec<u8>,
+}
+
+struct CachedFrameWorldCameras {
+    uniform: CameraUniform,
+    shroud_view: Option<wgpu::TextureView>,
+    shroud_source: Option<wgpu::Buffer>,
+    groups: [wgpu::BindGroup; 2],
 }
 
 impl BatchRenderer {
@@ -1688,18 +1737,20 @@ impl BatchRenderer {
             });
 
         let default_source_indices = source_index_texture_on_device(device, queue, &[1], 1, 1);
-        let clear_house = |width: u32| {
+        let clear_house = |size: [u32; 2]| {
             page_texture_on_device(
                 device,
                 queue,
-                &vec![0; width as usize * 2],
-                [width, 1],
+                &vec![0; (size[0] * size[1]) as usize * 2],
+                size,
                 wgpu::TextureFormat::Rg8Unorm,
             )
             .create_view(&Default::default())
         };
-        let default_source_house = clear_house(1);
-        let own_cover_house = clear_house(2);
+        let default_source_house = clear_house([1, 1]);
+        let own_cover_house = clear_house([2, 1]);
+        let own_shadows_house = clear_house([2, 2]);
+        let chrome_source_house = clear_house([1, 2]);
         let default_source_ramps = page_texture_on_device(
             device,
             queue,
@@ -2495,7 +2546,9 @@ impl BatchRenderer {
             default_source_indices,
             default_source_house,
             own_cover_house,
+            own_shadows_house,
             default_source_ramps,
+            chrome_source_house,
             picture_ramps,
             picture_ramps_view,
             zdepth_texture_bind_group_layout,
@@ -2525,6 +2578,8 @@ impl BatchRenderer {
             neutral_a: (neutral_a, neutral_a_uniform),
             neutral_smooth_light,
             surface_format,
+            shell_scratch: std::cell::RefCell::new(ShellScratchBuffer::default()),
+            frame_world_cameras: std::cell::RefCell::new(None),
         }
     }
 
@@ -2662,6 +2717,7 @@ impl BatchRenderer {
             width,
             height,
             own_cover: false,
+            hd: None,
         }
     }
 
@@ -2899,6 +2955,7 @@ impl BatchRenderer {
             width,
             height,
             own_cover: false,
+            hd: None,
         }
     }
 
@@ -3066,6 +3123,7 @@ impl BatchRenderer {
                 width,
                 height,
                 own_cover: false,
+                hd: None,
             },
             indices,
         )
@@ -3099,6 +3157,7 @@ impl BatchRenderer {
             width,
             height,
             own_cover: false,
+            hd: None,
         }
     }
 
@@ -3169,18 +3228,44 @@ impl BatchRenderer {
         )
     }
 
+    /// VERA's HD art (`docs/en/hd-art.md`, "HD interface"): the binding of
+    /// a menu page's 2x twin `color` beside the page's 1x `indices`. Unlike a
+    /// picture's twin it draws its pixels' own alpha, as the 1x page does
+    /// (`sprite_source.wgsl` `chrome_hd_color`).
+    pub(crate) fn create_chrome_hd_binding(
+        &self,
+        device: &wgpu::Device,
+        color: &wgpu::TextureView,
+        indices: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        self.hd_binding(
+            device,
+            "Chrome HD binding",
+            color,
+            indices,
+            &self.chrome_source_house,
+            &self.picture_ramps_view,
+        )
+    }
+
     /// [`Self::create_picture_hd_binding`] of an overlay or bridge page's HD
     /// art twin (`hd_terrain::RgbaTwin`). `own_cover`: its pictures bring their
     /// own outline, which `sprite_source.wgsl` (`source_cover`) learns from the
-    /// house layer, as these pages have no house colour.
+    /// house layer, as these pages have no house colour. `own_shadows`: so do
+    /// their shadows (`source_own_shadows`).
     pub fn create_twin_binding(
         &self,
         device: &wgpu::Device,
         color: &wgpu::TextureView,
         indices: &wgpu::TextureView,
         own_cover: bool,
+        own_shadows: bool,
     ) -> wgpu::BindGroup {
-        let house = own_cover.then_some(&self.own_cover_house);
+        let house = own_cover.then_some(if own_shadows {
+            &self.own_shadows_house
+        } else {
+            &self.own_cover_house
+        });
         self.create_picture_hd_binding(device, color, indices, house)
     }
 
@@ -3377,6 +3462,7 @@ impl BatchRenderer {
             zoom,
             1.0,
             depth_axis,
+            false,
         );
     }
 
@@ -3386,6 +3472,8 @@ impl BatchRenderer {
     /// `frame_scale`, and the UI camera scales frame pixels by `frame_scale`
     /// (whole frame pixels, as the world camera snaps world pixels). With no
     /// Options zoom (`frame_scale` 1) this is `update_camera`.
+    /// `smooth_shadows`: VERA's HD art draws shadows' outlines at the
+    /// target's pixels (docs/en/hd-art.md "Smooth shadows").
     pub fn update_match_camera(
         &self,
         queue: &wgpu::Queue,
@@ -3394,8 +3482,17 @@ impl BatchRenderer {
         zoom: f32,
         frame_scale: f32,
         depth_axis: DepthAxis,
+        smooth_shadows: bool,
     ) {
-        self.update_cameras(queue, screen, camera, zoom, frame_scale, depth_axis);
+        self.update_cameras(
+            queue,
+            screen,
+            camera,
+            zoom,
+            frame_scale,
+            depth_axis,
+            smooth_shadows,
+        );
     }
 
     /// Upload the world camera, and its UI camera at `ui_zoom` target pixels
@@ -3408,6 +3505,7 @@ impl BatchRenderer {
         zoom: f32,
         ui_zoom: f32,
         depth_axis: DepthAxis,
+        smooth_shadows: bool,
     ) {
         // Round camera to integer world pixels so adjacent terrain tiles,
         // native Z rows and the A plane stay on one exact world lattice. When
@@ -3432,7 +3530,9 @@ impl BatchRenderer {
             zoom,
             world_origin_y: depth_axis.origin_y,
             world_height: depth_axis.world_height.max(1.0),
-            _pad: debug_depth_view,
+            // Flags the Z-tested shaders read: 1 the depth view, 2 smooth
+            // shadows (`zsprite_shader.wgsl` `smooth_shadows`).
+            _pad: debug_depth_view + if smooth_shadows { 2.0 } else { 0.0 },
 
             native_z_origin_y: 0.0,
             native_z_pan: 0.0,
@@ -3517,6 +3617,16 @@ impl BatchRenderer {
             subpixel_offset: self.camera_uniform().subpixel_offset,
             ..self.ui_camera_uniform()
         };
+        let shroud_pair = shroud.map(|s| s.gpu_source());
+        let shroud_view = shroud_pair.map(|(v, _)| v);
+        let shroud_source = shroud_pair.map(|(_, b)| b);
+        if let Some(cached) = self.frame_world_cameras.borrow().as_ref()
+            && bytemuck::bytes_of(&cached.uniform) == bytemuck::bytes_of(&uniform)
+            && cached.shroud_view.as_ref() == shroud_view
+            && cached.shroud_source.as_ref() == shroud_source
+        {
+            return [cached.groups[0].clone(), cached.groups[1].clone()];
+        }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Frame world projection"),
             contents: &crate::render::webgl::uniform_bytes(device, bytemuck::bytes_of(&uniform)),
@@ -3534,8 +3644,7 @@ impl BatchRenderer {
             &self.voxel_depth,
             &self.voxel_shapes,
         );
-        let world = if let Some(shroud) = shroud {
-            let (view, source) = shroud.gpu_source();
+        let world = if let Some((view, source)) = shroud_pair {
             camera_group(
                 device,
                 &self.camera_bind_group_layout,
@@ -3551,6 +3660,12 @@ impl BatchRenderer {
         } else {
             neutral.clone()
         };
+        *self.frame_world_cameras.borrow_mut() = Some(CachedFrameWorldCameras {
+            uniform,
+            shroud_view: shroud_view.cloned(),
+            shroud_source: shroud_source.cloned(),
+            groups: [world.clone(), neutral.clone()],
+        });
         [world, neutral]
     }
 
@@ -3601,6 +3716,41 @@ impl BatchRenderer {
                     usage: wgpu::BufferUsages::VERTEX,
                 });
         Some((buffer, instances.len() as u32))
+    }
+
+    /// Upload a packed shell/menu frame's instances into a single persistent
+    /// GPU vertex buffer, skipping `queue.write_buffer` when the bytes match
+    /// the last upload (zero Vulkan buffer/staging churn on static menus).
+    pub fn upload_shell_instances(
+        &self,
+        gpu: &GpuContext,
+        instances: &[SpriteInstance],
+    ) -> Option<wgpu::Buffer> {
+        if instances.is_empty() {
+            return None;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(instances);
+        let mut scratch = self.shell_scratch.borrow_mut();
+        let needs_alloc = scratch.buffer.is_none() || instances.len() > scratch.capacity;
+        if needs_alloc {
+            let new_cap = instances.len().max(256).next_power_of_two();
+            let byte_size = (new_cap * std::mem::size_of::<SpriteInstance>()) as u64;
+            scratch.buffer = Some(gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Persistent Shell Scratch Instances"),
+                size: byte_size,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            scratch.capacity = new_cap;
+            scratch.uploaded.clear();
+        }
+        let buffer = scratch.buffer.as_ref().expect("shell scratch buffer").clone();
+        if scratch.uploaded.as_slice() != bytes {
+            gpu.queue().write_buffer(&buffer, 0, bytes);
+            scratch.uploaded.clear();
+            scratch.uploaded.extend_from_slice(bytes);
+        }
+        Some(buffer)
     }
 
     /// Draw a sub-range of voxel sprite instances using the voxel sprite pipeline.
@@ -3938,6 +4088,7 @@ impl BatchRenderer {
             width,
             height,
             own_cover: false,
+            hd: None,
         }
     }
 
@@ -3956,7 +4107,7 @@ impl BatchRenderer {
         }
         render_pass.set_pipeline(&self.overlay_pipeline);
         render_pass.set_bind_group(0, &self.surface_camera_bind_group, &[]);
-        render_pass.set_bind_group(1, &texture.bind_group, &[]);
+        render_pass.set_bind_group(1, texture.shown_binding(), &[]);
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..6, 0..count);
     }
@@ -4191,8 +4342,22 @@ impl BatchRenderer {
         count: u32,
         smooth: bool,
     ) {
-        if !smooth {
-            self.draw_with_buffer_passthrough(render_pass, texture, buffer, count);
+        self.draw_chrome_range(render_pass, texture, buffer, 0, count, smooth);
+    }
+
+    pub fn draw_chrome_range<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        texture: &'a BatchTexture,
+        buffer: &'a wgpu::Buffer,
+        start: u32,
+        count: u32,
+        smooth: bool,
+    ) {
+        // The smoothing reads a 1x page's own texels; an HD twin is drawn
+        // as it is.
+        if !smooth || (texture.hd.is_some() && crate::render::hd_switch::interface()) {
+            self.draw_with_buffer_passthrough_range(render_pass, texture, buffer, start, count);
             return;
         }
         if count == 0 {
@@ -4200,9 +4365,9 @@ impl BatchRenderer {
         }
         render_pass.set_pipeline(&self.smooth_chrome_pipeline);
         render_pass.set_bind_group(0, &self.surface_camera_bind_group, &[]);
-        render_pass.set_bind_group(1, &texture.bind_group, &[]);
+        render_pass.set_bind_group(1, texture.shown_binding(), &[]);
         render_pass.set_vertex_buffer(0, buffer.slice(..));
-        render_pass.draw(0..6, 0..count);
+        render_pass.draw(0..6, start..start + count);
     }
 
     /// A contiguous direct-store range, bypassing both A and Z. Health pips
@@ -4238,7 +4403,7 @@ impl BatchRenderer {
         }
         render_pass.set_pipeline(&self.surface_store_pipeline);
         render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
-        render_pass.set_bind_group(1, &texture.bind_group, &[]);
+        render_pass.set_bind_group(1, texture.shown_binding(), &[]);
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..6, 0..count);
     }
@@ -4285,7 +4450,7 @@ impl BatchRenderer {
         }
         render_pass.set_pipeline(&self.overlay_passthrough_pipeline);
         render_pass.set_bind_group(0, &self.ui_camera_bind_group, &[]);
-        render_pass.set_bind_group(1, &texture.bind_group, &[]);
+        render_pass.set_bind_group(1, texture.shown_binding(), &[]);
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..6, 0..count);
     }
@@ -4314,7 +4479,7 @@ impl BatchRenderer {
         }
         render_pass.set_pipeline(&self.depth_stamp_pipeline);
         render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
-        render_pass.set_bind_group(1, &texture.bind_group, &[]);
+        render_pass.set_bind_group(1, texture.shown_binding(), &[]);
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..6, 0..count);
     }
@@ -4337,7 +4502,7 @@ impl BatchRenderer {
         }
         render_pass.set_pipeline(&self.depth_test_pipeline);
         render_pass.set_bind_group(0, &self.surface_camera_bind_group, &[]);
-        render_pass.set_bind_group(1, &texture.bind_group, &[]);
+        render_pass.set_bind_group(1, texture.shown_binding(), &[]);
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..6, 0..count);
     }
@@ -4502,7 +4667,7 @@ impl BatchRenderer {
         }
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
-        render_pass.set_bind_group(1, &texture.bind_group, &[]);
+        render_pass.set_bind_group(1, texture.shown_binding(), &[]);
         render_pass.set_bind_group(2, zshape, &[]);
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..6, start..start + count);
@@ -4570,7 +4735,7 @@ impl BatchRenderer {
         }
         render_pass.set_pipeline(&self.frame_passthrough_pipeline);
         render_pass.set_bind_group(0, camera, &[]);
-        render_pass.set_bind_group(1, &texture.bind_group, &[]);
+        render_pass.set_bind_group(1, texture.shown_binding(), &[]);
         render_pass.set_vertex_buffer(0, buffer.slice(..));
         render_pass.draw(0..6, instances);
     }
@@ -4586,7 +4751,7 @@ impl BatchRenderer {
     ) {
         self.draw_passthrough_group(
             render_pass,
-            &texture.bind_group,
+            texture.shown_binding(),
             buffer,
             camera,
             start..start + count,

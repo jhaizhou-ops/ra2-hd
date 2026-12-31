@@ -99,11 +99,29 @@ fn target(state: &AppState) -> Option<(ImeTarget, RectPx)> {
             &state.saved_games,
             &state.exit,
         )
+        .or_else(|| page_edit_target(state))
     }
     #[cfg(any(target_os = "android", target_os = "horizon"))]
     {
         edit_target(state)
     }
+}
+
+/// HarmonyOS phones and tablets: the page's other edits (the online login, the
+/// player's name), which a computer types into with its own keyboard, once the
+/// player taps one.
+#[cfg(target_env = "ohos")]
+fn page_edit_target(state: &AppState) -> Option<(ImeTarget, RectPx)> {
+    if crate::ohos_hud::desktop() {
+        return None;
+    }
+    let (screen, edit) = gui_edit(state).filter(|(screen, _)| *screen != GuiScreen::ChooseMap)?;
+    (!screen.needs_tap() || gui_armed(state)).then_some((ImeTarget::Gui, edit.rect))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "horizon", target_env = "ohos")))]
+fn page_edit_target(_state: &AppState) -> Option<(ImeTarget, RectPx)> {
+    None
 }
 
 /// The desktop's and the browser's edits that take an input method.
@@ -505,6 +523,9 @@ pub(crate) fn sync(state: &mut AppState) {
         ),
         None => (String::new(), false),
     };
+    #[cfg(target_env = "ohos")]
+    let secret = target == Some(ImeTarget::Gui)
+        && gui_edit(state).is_some_and(|(_, edit)| edit.secret);
     let platform = &mut state.platform;
     let ime = &mut platform.ime;
     if focus_changed {
@@ -514,9 +535,16 @@ pub(crate) fn sync(state: &mut AppState) {
         log::info!("IME target {target:?}");
         ime.cancel();
         ime.set_target(target);
+        #[cfg(any(target_os = "ios", target_env = "ohos"))]
+        ime.set_ios_armed(None);
     }
-    if ime.allowed() != target.is_some() || (cfg!(target_os = "horizon") && focus_changed) {
-        ime.set_allowed(target.is_some());
+    #[cfg(not(any(target_os = "ios", target_env = "ohos")))]
+    let wanted = target.is_some();
+    #[cfg(any(target_os = "ios", target_env = "ohos"))]
+    let wanted = target
+        .is_some_and(|target| !ios::needs_tap(target) || ime.ios_armed() == Some(target));
+    if ime.allowed() != wanted || (cfg!(target_os = "horizon") && focus_changed) {
+        ime.set_allowed(wanted);
         #[cfg(target_os = "horizon")]
         {
             platform.window.set_ime_initial_text(&seed);
@@ -547,9 +575,21 @@ pub(crate) fn sync(state: &mut AppState) {
             });
         }
     }
+    // The player may have closed the keyboard with its own button; a new tap
+    // on the edit brings it back.
+    #[cfg(target_env = "ohos")]
+    if crate::util::android_ime::take_show_request() && ime.allowed() {
+        platform.window.set_ime_allowed(true);
+    }
     if let Some((_, rect)) = found
         && ime.area() != Some(rect)
     {
+        #[cfg(target_env = "ohos")]
+        platform.window.set_ime_purpose(if secret {
+            winit::window::ImePurpose::Password
+        } else {
+            winit::window::ImePurpose::Normal
+        });
         ime.set_area(rect);
         platform.window.set_ime_cursor_area(
             PhysicalPosition::new(rect.x, rect.y),
@@ -574,7 +614,11 @@ pub(crate) fn keyboard_active(state: &AppState) -> bool {
 }
 
 /// Android/Horizon: a GUI page's focused `Edit`, as the platform's buffer needs it.
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
+#[cfg_attr(
+    target_env = "ohos",
+    allow(dead_code, reason = "Android seeds its input method's own buffer from these")
+)]
 struct GuiEdit {
     text: String,
     /// The caret, in characters, as `Prop::Caret` holds it.
@@ -591,7 +635,7 @@ struct GuiEdit {
 
 /// Android/Horizon: the GUI page whose focused edit takes text now, and how its text
 /// reaches that page.
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuiScreen {
     LanLobby,
@@ -621,7 +665,7 @@ enum GuiScreen {
     CoopScore,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 impl GuiScreen {
     /// Android shows the keyboard for a tapped edit only, on the pages that
     /// give their edit the focus when they open. The WOL lobby and the
@@ -642,7 +686,7 @@ impl GuiScreen {
 }
 
 /// Android/Horizon: the page whose GUI owns the focused edit, with that page's tree.
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
 fn gui_screen(state: &AppState) -> Option<(GuiScreen, &vera20k_gui::Gui)> {
     use crate::app::input::precedence::{InputLayer, ScreenPage, input_layer};
     use crate::ui::pause_menu::InGameMenuState;
@@ -738,7 +782,7 @@ fn gui_screen(state: &AppState) -> Option<(GuiScreen, &vera20k_gui::Gui)> {
 
 /// Android/Horizon: a GUI tree's focused edit, or none when it holds the focus
 /// somewhere else or nowhere.
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
 fn focused_edit(gui: &vera20k_gui::Gui) -> Option<GuiEdit> {
     use vera20k_gui::{NodeKind, Prop, Value};
     let node = gui.focus()?;
@@ -772,7 +816,7 @@ fn focused_edit(gui: &vera20k_gui::Gui) -> Option<GuiEdit> {
 }
 
 /// Android/Horizon: the focused edit of the page that takes text now.
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
 fn gui_edit(state: &AppState) -> Option<(GuiScreen, GuiEdit)> {
     let (screen, gui) = gui_screen(state)?;
     Some((screen, focused_edit(gui)?))
@@ -780,7 +824,7 @@ fn gui_edit(state: &AppState) -> Option<(GuiScreen, GuiEdit)> {
 
 /// Android: the shell dialog whose edit the player tapped; a page's own edits
 /// then take the keyboard (`util::android_ime::arm`).
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 fn gui_armed(state: &AppState) -> bool {
     let shell = &state.frontend.skirmish_shell_state;
     let controller = gui_screen(state).and_then(|(screen, _)| match screen {
@@ -815,7 +859,7 @@ fn gui_armed(state: &AppState) -> bool {
 /// Android/Horizon: the WOL lobby's own dialog (`0x113`) takes the keys, with no page
 /// dialog over it: its edits live in the lobby's own GUI tree, beside the
 /// shell's stack.
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
 fn lobby_shows(
     frontend: &crate::app::frontend::state::FrontendState,
     exit: &crate::app::process_exit::ProcessExit,
@@ -830,7 +874,7 @@ fn lobby_shows(
 
 /// Android/Horizon: one typed character, or Backspace/End, into the focused
 /// GUI page's edit, through that page's own key path.
-#[cfg(any(target_os = "android", target_os = "horizon"))]
+#[cfg(any(target_os = "android", target_os = "horizon", target_env = "ohos"))]
 fn gui_key(state: &mut AppState, code: Option<winit::keyboard::KeyCode>, text: Option<&str>) {
     let Some((screen, _)) = gui_screen(state) else {
         return;
@@ -858,9 +902,6 @@ fn gui_key(state: &mut AppState, code: Option<winit::keyboard::KeyCode>, text: O
             crate::app::online_driver::wol::route(state, key);
         }
         GuiScreen::Skirmish => {
-            // The page's own key path takes a physical code; a soft keyboard's
-            // text goes through its text argument with Enter as the code.
-            let code = code.unwrap_or(winit::keyboard::KeyCode::Enter);
             crate::app::shell_skirmish::handle_skirmish_shell_key_input(
                 &state.platform,
                 &state.renderer.bit_font,
@@ -935,6 +976,10 @@ fn gui_key(state: &mut AppState, code: Option<winit::keyboard::KeyCode>, text: O
                 );
             }
         }
+        // HarmonyOS types there through `ImeTarget::ChooseMapSearch`.
+        #[cfg(target_env = "ohos")]
+        GuiScreen::ChooseMap => {}
+        #[cfg(any(target_os = "android", target_os = "horizon"))]
         GuiScreen::ChooseMap => match code {
             #[cfg(target_os = "horizon")]
             Some(winit::keyboard::KeyCode::End) => {
@@ -1053,40 +1098,7 @@ fn gui_key(state: &mut AppState, code: Option<winit::keyboard::KeyCode>, text: O
             );
         }
         GuiScreen::PlayProfiles => {
-            if let Some(action) = crate::app::shell_play_profiles::handle_play_profiles_key(
-                &mut state.platform,
-                &state.config,
-                &mut state.renderer,
-                &mut state.shell_art,
-                &mut state.shell_layout,
-                &mut state.frontend.skirmish_shell_state,
-                &mut state.frontend.multiplayer_shell_runtime,
-                &mut state.match_state.match_presentation,
-                &mut state.frontend.play_profiles,
-                &mut state.dialogs,
-                &mut state.process_assets,
-                &state.strings,
-                &mut state.settings,
-                code,
-                text,
-            ) {
-                crate::app::shell_play_profiles::finish_play_profiles_action(
-                    &state.platform,
-                    &state.config,
-                    &state.renderer,
-                    &mut state.shell_art,
-                    &mut state.frontend.chrome,
-                    &mut state.frontend.main_menu,
-                    &mut state.frontend.skirmish_shell_state,
-                    &mut state.frontend.play_profiles,
-                    &mut state.dialogs,
-                    &state.process_assets,
-                    &state.strings,
-                    &state.audio,
-                    &state.settings,
-                    action,
-                );
-            }
+            play_profiles_key(state, code, text);
         }
         #[cfg(target_os = "horizon")]
         GuiScreen::CoopScore => {
@@ -1097,6 +1109,55 @@ fn gui_key(state: &mut AppState, code: Option<winit::keyboard::KeyCode>, text: O
                 text,
             );
         }
+    }
+}
+
+/// One typed character or key into the Play Profiles page's edit, with what
+/// the page then does.
+#[cfg(any(
+    target_os = "android",
+    target_os = "horizon",
+    target_os = "ios",
+    target_env = "ohos"
+))]
+fn play_profiles_key(
+    state: &mut AppState,
+    code: Option<winit::keyboard::KeyCode>,
+    text: Option<&str>,
+) {
+    if let Some(action) = crate::app::shell_play_profiles::handle_play_profiles_key(
+        &mut state.platform,
+        &state.config,
+        &mut state.renderer,
+        &mut state.shell_art,
+        &mut state.shell_layout,
+        &mut state.frontend.skirmish_shell_state,
+        &mut state.frontend.multiplayer_shell_runtime,
+        &mut state.match_state.match_presentation,
+        &mut state.frontend.play_profiles,
+        &mut state.dialogs,
+        &mut state.process_assets,
+        &state.strings,
+        &mut state.settings,
+        code,
+        text,
+    ) {
+        crate::app::shell_play_profiles::finish_play_profiles_action(
+            &state.platform,
+            &state.config,
+            &state.renderer,
+            &mut state.shell_art,
+            &mut state.frontend.chrome,
+            &mut state.frontend.main_menu,
+            &mut state.frontend.skirmish_shell_state,
+            &mut state.frontend.play_profiles,
+            &mut state.dialogs,
+            &state.process_assets,
+            &state.strings,
+            &state.audio,
+            &state.settings,
+            action,
+        );
     }
 }
 
@@ -1240,6 +1301,130 @@ mod android {
             ImeTarget::InGameChat => crate::app::input_driver::chat_backspace(state),
             ImeTarget::Gui => gui_key(state, Some(winit::keyboard::KeyCode::Backspace), None),
         }
+    }
+}
+
+/// iOS: winit's soft keyboard. Its letters come as key presses with no
+/// physical key and its Return as the text "\n" (Backspace has a key code and
+/// takes the normal path). HarmonyOS phones and tablets wait for the same tap;
+/// their text comes as `Ime` events.
+#[cfg(any(target_os = "ios", target_env = "ohos"))]
+pub(crate) mod ios {
+    #[cfg(target_os = "ios")]
+    use super::{SavedGameInput, commit, play_profiles_key};
+    use super::{ImeTarget, target};
+    use crate::app::AppState;
+    use winit::event::{ElementState, MouseButton, WindowEvent};
+    use winit::keyboard::{KeyCode, PhysicalKey};
+
+    /// The edits a page keeps focused while it shows; the dialogs' and the
+    /// in-game line's open for typing, so their keyboard comes at once.
+    pub(super) fn needs_tap(target: ImeTarget) -> bool {
+        // A HarmonyOS PC types on its own keyboard.
+        #[cfg(target_env = "ohos")]
+        if crate::ohos_hud::desktop() {
+            return false;
+        }
+        matches!(
+            target,
+            ImeTarget::LanLobbyChat
+                | ImeTarget::SetupChat
+                | ImeTarget::WolLobbyEdit
+                | ImeTarget::ChooseMapSearch
+                | ImeTarget::PlayProfiles
+        )
+    }
+
+    /// Takes the soft keyboard's text, and arms or disarms the tapped edit.
+    /// True when the event is used up.
+    pub(crate) fn window_event(state: &mut AppState, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let pointer = state.match_state.input.pointer_in_window();
+                let tapped = target(state).and_then(|(target, rect)| {
+                    let (x, y) = pointer?;
+                    rect.contains(x as i32, y as i32).then_some(target)
+                });
+                // The player may have closed the keyboard with its own button.
+                #[cfg(target_env = "ohos")]
+                if tapped.is_some_and(needs_tap) && tapped == state.platform.ime.ios_armed() {
+                    state.platform.window.set_ime_allowed(true);
+                }
+                state.platform.ime.set_ios_armed(tapped);
+                false
+            }
+            #[cfg(target_env = "ohos")]
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state.is_pressed()
+                    && event.physical_key == PhysicalKey::Code(KeyCode::Enter) =>
+            {
+                state.platform.ime.set_ios_armed(None);
+                crate::util::android_ime::clear_armed();
+                false
+            }
+            #[cfg(target_os = "ios")]
+            WindowEvent::KeyboardInput { event, .. }
+                if matches!(event.physical_key, PhysicalKey::Unidentified(_)) =>
+            {
+                if event.state.is_pressed()
+                    && let Some(text) = event.text.as_deref()
+                {
+                    if text == "\n" || text == "\r" {
+                        enter(state);
+                    } else {
+                        commit(state, text);
+                    }
+                    state.platform.window.request_redraw();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Return: the edit's Enter, then the keyboard goes.
+    #[cfg(target_os = "ios")]
+    fn enter(state: &mut AppState) {
+        let enter = Some(KeyCode::Enter);
+        match target(state).map(|(target, _)| target) {
+            Some(ImeTarget::InGameChat) => {
+                crate::app::input_driver::chat_send_touch(state);
+            }
+            Some(ImeTarget::LanLobbyChat) => {
+                crate::app::online_driver::lan::route(
+                    state,
+                    crate::app::shell_lan::LanInput::Press(enter, None),
+                );
+            }
+            Some(ImeTarget::SetupChat) => {
+                crate::app::online_driver::setup::route(
+                    state,
+                    crate::app::input::multiplayer_setup::SetupInput::Press(enter, None),
+                );
+            }
+            Some(ImeTarget::WolLobbyEdit) => {
+                crate::app::online_driver::wol::route(
+                    state,
+                    crate::app::online_driver::wol::WolCall::LobbyKey(enter, None),
+                );
+            }
+            Some(ImeTarget::MainMenuConversionName | ImeTarget::InGameConversionName) => {
+                crate::app::App::saved_game_input(
+                    state,
+                    SavedGameInput::Key {
+                        code: enter,
+                        text: None,
+                    },
+                )
+            }
+            Some(ImeTarget::PlayProfiles) => play_profiles_key(state, enter, None),
+            Some(ImeTarget::CheatPanel | ImeTarget::ChooseMapSearch) | None => {}
+        }
+        state.platform.ime.set_ios_armed(None);
     }
 }
 
@@ -1413,7 +1598,7 @@ fn commit(state: &mut AppState, text: &str) {
                 Some(text),
             );
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         Some(ImeTarget::Gui) => gui_key(state, None, Some(text)),
         #[cfg(target_os = "horizon")]
         Some(ImeTarget::Gui) => {

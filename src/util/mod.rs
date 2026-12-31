@@ -47,6 +47,13 @@ pub mod legacy_crt_rng;
 pub mod lepton;
 pub mod logging;
 pub mod lookup_hash;
+// The downloadable resource pack, unpacked natively (iOS) from a seekable ZIP.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub mod resource_pack;
+// One import of that pack on a background thread (iOS, the macOS app and
+// HarmonyOS).
+#[cfg(any(target_os = "ios", target_os = "macos", target_env = "ohos"))]
+pub mod pack_import;
 pub mod lzo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod match_rejoin;
@@ -99,6 +106,7 @@ pub mod voxel_slope;
 pub mod file_system;
 pub mod mappic;
 pub mod sync;
+pub mod thread_priority;
 pub mod thread_stack;
 pub mod time;
 

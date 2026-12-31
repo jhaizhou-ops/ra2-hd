@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Red Alert 2</string>
+	<key>CFBundleExecutable</key>
+	<string>Red Alert 2</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>@BUNDLE_ID@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+		<string>zh-Hant</string>
+	</array>
+	<key>CFBundleName</key>
+	<string>Red Alert 2</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.strategy-games</string>
+	<key>LSHasLocalizedDisplayName</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<string>@MINIMUM_MACOS@</string>
+	<key>LSSupportsGameMode</key>
+	<true/>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>The game reads the game files you chose from this location.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>The game reads the game files you chose from this location.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>The game reads the game files you chose from this location.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Halvor Nikolai Rusten and contributors. Free software under the GNU GPL version 3. Not affiliated with or endorsed by Electronic Arts.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>The game reads the game files you chose from this location.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>The game reads the game files you chose from this location.</string>
+</dict>
+</plist>
